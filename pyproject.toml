@@ -1,0 +1,16 @@
+[project]
+name = "comfyui-workflow-ETA"
+version = "0.2.36"
+description = 'Workflow ETA: automatic timing history and a live display for ComfyUI workflows'
+authors = [{name = "IA-gyz"}]
+license = {text = "MIT"}
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["pillow"]
+
+[project.urls]
+Repository = "https://github.com/IA-gyz/comfyui-workflow-ETA"
+
+[tool.comfy]
+PublisherId = "IA-gyz"
+DisplayName = "Workflow ETA"
