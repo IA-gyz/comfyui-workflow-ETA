@@ -536,7 +536,14 @@ function updateWorkflowETA(payload) {
     mergeWorkflowWatched(payload);
     latest = payload;
     if (typeof payload.copy_to_log === "boolean") applyWorkflowCopyToLog(payload.copy_to_log);
-    workflowWatchDialog?._workflowRender?.();
+    if (workflowWatchDialog) {
+        // Rebuilding the table drops tooltips and text selection, so only do it when its data changed.
+        const signature = JSON.stringify(latest.watched ?? null);
+        if (signature !== workflowWatchDialog._workflowSignature) {
+            workflowWatchDialog._workflowSignature = signature;
+            workflowWatchDialog._workflowRender?.();
+        }
+    }
     revision++;
     for (const node of displays) { node.setDirtyCanvas(true, false); syncWorkflowDOMWidget(node); }
     scheduleWorkflowBarAnimation();

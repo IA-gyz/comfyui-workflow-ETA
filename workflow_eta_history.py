@@ -52,6 +52,7 @@ def make_workflow_eta_signature(class_type, inputs, lineage=(), workload=()):
 
 
 _GRAPH_COSMETIC_KEY = re.compile(r"title|name|label|comment|^text$|prompt|output_\d+|filename|filepath|path$", re.I)
+_GRAPH_FUNCTIONAL_KEYS = frozenset(("sampler_name", "guider_name", "scheduler_name"))  # match the cosmetic pattern, change timing
 _GRAPH_MEDIA_EXT = _MODEL_EXTS + (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".mov", ".mkv", ".webm")
 _GRAPH_CTRL_KEYS = ("width", "height", "batch", "frames", "duration", "effective_generated_frames", "source_reference_images")
 
@@ -68,7 +69,7 @@ def make_workflow_eta_graph_signature(graph, model_map=None, workloads=None):
         node = graph.get(nid) or {}
         literals = {}
         for key in sorted((node.get("inputs") or {})):
-            if key in _IGNORED_KEYS or _GRAPH_COSMETIC_KEY.search(key):
+            if key in _IGNORED_KEYS or (key not in _GRAPH_FUNCTIONAL_KEYS and _GRAPH_COSMETIC_KEY.search(key)):
                 continue
             value = (node.get("inputs") or {})[key]
             if isinstance(value, (list, tuple, dict)):
@@ -263,7 +264,7 @@ class WorkflowETAHistory:
             return None
         with self._lock:
             rows = self._db.execute(
-                "SELECT duration FROM runs WHERE graph_sig=? AND cold=? AND device=? ORDER BY id DESC LIMIT 30",
+                "SELECT duration FROM runs WHERE graph_sig=? AND cold=? AND device=? AND n_cached=0 ORDER BY id DESC LIMIT 30",
                 (graph_sig, int(bool(cold)), device)).fetchall()
         values = [r[0] for r in rows if _workflow_eta_valid(r[0])]
         if not values:

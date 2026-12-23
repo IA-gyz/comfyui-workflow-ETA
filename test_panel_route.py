@@ -166,11 +166,11 @@ if web is not None:
                 assert status == 500 and body["ok"] is False and "kaboom" in body["error"], (status, body)
 
                 # remote machines are refused
-                real_is_loopback = module._workflow_eta_is_loopback
-                module._workflow_eta_is_loopback = lambda remote: False
+                real_is_local = module._workflow_eta_is_local_request
+                module._workflow_eta_is_local_request = lambda request: False
                 status, body = await click()
                 assert status == 403 and body["ok"] is False, (status, body)
-                module._workflow_eta_is_loopback = real_is_loopback
+                module._workflow_eta_is_local_request = real_is_local
 
                 # the status endpoint carries the contract fields the panel checks
                 response = await client.get("/workflow/eta/status")

@@ -8,6 +8,7 @@ import json
 import math
 import os
 import platform
+import re
 import sys
 import threading
 import uuid
@@ -29,6 +30,13 @@ def _limit_from_environment(name, default, scale=1):
         return default
     return value * scale if value >= 0 else default
 _SECRET_KEYS = {'password','passwd','api_key','apikey','access_token','refresh_token','authorization','cookie','cookies','client_secret','secret_key'}
+
+_SECRET_PATTERN = re.compile(r'(api_?key|(^|_)(token|secret|password|passwd))$')
+
+def is_secret_key(key):
+    """True for names that hold a credential (hf_token, openaiApiKey), not for max_tokens or tokenizer."""
+    name = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', str(key)).lower().replace('-', '_')
+    return str(key).lower() in _SECRET_KEYS or name in _SECRET_KEYS or bool(_SECRET_PATTERN.search(name))
 
 class WorkflowETAExportBusy(RuntimeError):
     pass
@@ -54,7 +62,7 @@ def safe(value, depth=0, _budget=None):
                 result['__workflow_eta_omitted__']='event budget';break
             key=str(k)[:min(1024,max(0,budget[1]))]
             budget[1]-=len(key)
-            result[key]='[REDACTED]' if key.lower() in _SECRET_KEYS else safe(v,depth+1,budget)
+            result[key]='[REDACTED]' if is_secret_key(key) else safe(v,depth+1,budget)
         return result
     if isinstance(value,(list,tuple,set,frozenset)):
         result=[]
@@ -233,7 +241,7 @@ Each run_*.jsonl is append-only, schema 1. Event kinds: run_start (full graph, i
 
 Successful and aborted runs are recorded separately. Aborted runs are not successful timing calibration. For active/crashed runs, no terminal record or final runtime is invented. UI-derived known/full estimates and their uncertainty flags are retained separately. Initial full projections are remaining time at initial_elapsed; initial_expected_total includes that elapsed offset. Node actual durations may combine repeated execution segments; node_end events describe individual segments. Raw progress includes resets/duplicates; do not treat every event as one sampler step.
 
-Media files, tensor contents, full SQLite history and GPU memory telemetry are not included. Common credential-key values are redacted; free-text prompts and paths are retained and may contain personal information. Text strings over 1 MiB, nested data beyond depth 64, and lists beyond 20,000 items are explicitly truncated. Each event also has a shared 100,000-item and 4 MiB text budget (including dictionary keys). Each run is limited to 64 MiB. Existing files are not deleted automatically. Export defaults to the latest 20 run files, with a 64 MiB total raw-data budget. manifest.json lists omissions. Old runs from versions before 0.2.12 cannot be reconstructed retroactively.
+Media files, tensor contents and the full SQLite history are not included. GPU/RAM counters are included when machine observation is enabled. Common credential-key values are redacted; free-text prompts and paths are retained and may contain personal information. Text strings over 1 MiB, nested data beyond depth 64, and lists beyond 20,000 items are explicitly truncated. Each event also has a shared 100,000-item and 4 MiB text budget (including dictionary keys). Each run is limited to 64 MiB. The oldest run files are deleted automatically beyond the retention limits (default 200 runs or 256 MiB; WORKFLOW_ETA_DIAGNOSTICS_KEEP_RUNS / WORKFLOW_ETA_DIAGNOSTICS_MAX_MB, 0 = unlimited). Export defaults to the latest 20 run files, with a 64 MiB total raw-data budget. manifest.json lists omissions. Old runs from versions before 0.2.12 cannot be reconstructed retroactively.
 '''
         guide+='\nRuntime scalar propagation: runtime_values_resolved records authoritative singleton scalar outputs or cached linked inputs that changed workload resolution. Only pending predictions are refreshed. Original initial predictions, completed/current output-producer timing metadata and the selected source file are preserved. These corrections are run-local and never recovered from a previous generation.\n'
         guide+='\nMachine observations: machine_sample and model_management contain optional GPU/RAM/allocator and loaded/offloaded byte counters. Counters are not proof of checkpoint filename identity, and load_models_gpu timing does not encompass all initialization. Missing telemetry stays missing. runtime_prediction may contain interval_calibration based on prior completed forecast errors only. workflow_eta_replay.py performs read-only, timestamp-cutoff node backtests; this is distinct from replaying the executor.\n'

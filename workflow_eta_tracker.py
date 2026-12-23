@@ -19,8 +19,10 @@ import uuid
 
 try:
     from .workflow_eta_history import WorkflowETAHistory, make_workflow_eta_signature, make_workflow_eta_graph_signature
+    from .workflow_eta_diagnostics import is_secret_key
 except ImportError:  # standalone testing
     from workflow_eta_history import WorkflowETAHistory, make_workflow_eta_signature, make_workflow_eta_graph_signature
+    from workflow_eta_diagnostics import is_secret_key
 
 VERBOSE = os.environ.get("WORKFLOW_ETA_VERBOSE", "1") != "0"
 PUSH_EVENT = "workflow.eta"
@@ -500,6 +502,8 @@ def _workflow_eta_watch_rows(run, workloads, device):
             text = shown[memo] = json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
         return text
     def add(nid, key, value, group, raw=None):
+        if is_secret_key(key):  # rows reach /status, the websocket and exports under a generic "value" field
+            value, raw = "[REDACTED]", None
         cls = run.graph.get(nid, {}).get("class_type", "Context")
         try:
             row_id = ids.get((nid, cls, key))
@@ -609,34 +613,32 @@ from functools import lru_cache
 def _workflow_eta_video_header(binary, path, size, mtime_ns):
     import json
     import subprocess
-    try:
-        result = subprocess.run([binary, "-v", "error", "-protocol_whitelist", "file,pipe",
-            "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,duration,avg_frame_rate:stream_side_data=rotation:format=duration",
-            "-of", "json", "-i", path], capture_output=True, text=True, timeout=0.5, check=True)
-        if len(result.stdout) > 65536:
-            return None
-        metadata = json.loads(result.stdout)
-        stream = metadata.get("streams", [{}])[0]
-        width, height = int(stream.get("width", 0)), int(stream.get("height", 0))
-        if width <= 0 or height <= 0:
-            return None
-        for item in stream.get("side_data_list", []):
-            if abs(float(item.get("rotation", 0))) % 180 == 90:
-                width, height = height, width
-        count = stream.get("nb_frames")
-        frames = int(count) if str(count).isdigit() else None
-        duration=stream.get("duration") or (metadata.get("format") or {}).get("duration")
-        fps=_workflow_eta_rate(stream.get("avg_frame_rate"))
-        estimated=None
-        try:
-            seconds=float(duration)
-            if frames is None and fps and math.isfinite(seconds) and seconds>0:estimated=round(seconds*fps)
-        except (TypeError,ValueError,OverflowError):pass
-        return {"width": width, "height": height, "frames": frames,
-                "duration": duration, "frame_rate": stream.get("avg_frame_rate"),
-                "estimated_frames":estimated,"uncertain_frames": frames is None}
-    except Exception:
+    # Failures raise (the caller handles them), so lru_cache does not remember a timeout.
+    result = subprocess.run([binary, "-v", "error", "-protocol_whitelist", "file,pipe",
+        "-select_streams", "v:0", "-show_entries", "stream=width,height,nb_frames,duration,avg_frame_rate:stream_side_data=rotation:format=duration",
+        "-of", "json", "-i", path], capture_output=True, text=True, timeout=0.5, check=True)
+    if len(result.stdout) > 65536:
         return None
+    metadata = json.loads(result.stdout)
+    stream = metadata.get("streams", [{}])[0]
+    width, height = int(stream.get("width", 0)), int(stream.get("height", 0))
+    if width <= 0 or height <= 0:
+        return None
+    for item in stream.get("side_data_list", []):
+        if abs(float(item.get("rotation", 0))) % 180 == 90:
+            width, height = height, width
+    count = stream.get("nb_frames")
+    frames = int(count) if str(count).isdigit() else None
+    duration=stream.get("duration") or (metadata.get("format") or {}).get("duration")
+    fps=_workflow_eta_rate(stream.get("avg_frame_rate"))
+    estimated=None
+    try:
+        seconds=float(duration)
+        if frames is None and fps and math.isfinite(seconds) and seconds>0:estimated=round(seconds*fps)
+    except (TypeError,ValueError,OverflowError):pass
+    return {"width": width, "height": height, "frames": frames,
+            "duration": duration, "frame_rate": stream.get("avg_frame_rate"),
+            "estimated_frames":estimated,"uncertain_frames": frames is None}
 
 
 
@@ -2710,6 +2712,21 @@ def _workflow_eta_is_loopback(remote):
     return (getattr(address, "ipv4_mapped", None) or address).is_loopback
 
 
+def _workflow_eta_is_local_request(request):
+    """True when the click came from this machine: a loopback peer, or a peer using the address it connected to.
+
+    Requests carrying proxy headers are refused, because a same-host proxy makes remote users look local.
+    """
+    headers = getattr(request, "headers", None) or {}
+    if any(name in headers for name in ("Forwarded", "X-Forwarded-For", "X-Real-IP")):
+        return False
+    if _workflow_eta_is_loopback(request.remote):
+        return True
+    transport = getattr(request, "transport", None)
+    local = transport.get_extra_info("sockname") if transport is not None else None
+    return bool(local and request.remote) and local[0] == request.remote
+
+
 def _workflow_eta_panel_env():
     """Environment for the panel process: no inherited venv markers pointing at ComfyUI's interpreter."""
     import os
@@ -2852,8 +2869,8 @@ def install_workflow_eta():
     @PromptServer.instance.routes.post("/workflow/eta/open_panel")
     async def workflow_eta_open_panel(request):
         try:
-            # Launching a local desktop app is a side effect: loopback clients only (aiohttp calls it .remote).
-            if not _workflow_eta_is_loopback(request.remote):
+            # Launching a local desktop app is a side effect: requests from this machine only.
+            if not _workflow_eta_is_local_request(request):
                 return web.json_response({"ok": False, "error": "The panel can only be opened from the local machine"}, status=403)
             import asyncio
             loop = asyncio.get_running_loop()
