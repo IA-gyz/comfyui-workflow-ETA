@@ -54,6 +54,22 @@ function makePage(status) {
     assert.deepStrictEqual(page.urls, ["/workflow/eta/status?compact=1"], "the page never reads the inspector data, so it asks for the compact status");
     for (const key of ["bg", "title", "text", "muted", "strong", "accent", "track"]) assert.strictEqual(page.vars["--" + key], themes.midnight[key], key);
 
+    // 1b) the sampler-level live estimate shows while running and hides otherwise
+    page.send("workflow.eta", { state: "running", remaining: 120, elapsed: 30, nodes_done: 2, nodes_total: 8, fraction: 0.25,
+        confidence: "estimated", current_node_eta: { node: "6", class: "KSampler", value: 12, max: 20, step: 0.5, remaining: 4, pending: null } });
+    assert.strictEqual(page.text("nodeeta"), "Current: KSampler (#6) · 12/20 · ≈ 4s");
+    assert.strictEqual(page.element("nodeetacard").style.display, "");
+    page.send("workflow.eta", { state: "done", elapsed: 95 });
+    assert.strictEqual(page.element("nodeetacard").style.display, "none");
+    // 1c) the queue projection extends the nodes line while prompts wait behind the running one
+    page.send("workflow.eta", { state: "running", remaining: 120, elapsed: 30, nodes_done: 2, nodes_total: 8, nodes_cached: 1, fraction: 0.25,
+        confidence: "estimated", queue: { pending: 3, projected: 4500, unpriced: 0 } });
+    assert.ok(page.text("nodes").includes("· 3 queued · all ≈ 1h 15m 0s"), "queue projection on the page: " + page.text("nodes"));
+    page.send("workflow.eta", { state: "running", remaining: 120, elapsed: 30, nodes_done: 2, nodes_total: 8, nodes_cached: 1, fraction: 0.25,
+        confidence: "estimated", queue: { pending: 2, projected: null, unpriced: 2 } });
+    assert.ok(page.text("nodes").includes("· 2 queued · 2 unpriced"), "unpriced queue count on the page: " + page.text("nodes"));
+    page.send("workflow.eta", running);
+
     // 2) a live theme event restyles and repaints, and the new theme is NOT reverted by the older cached status
     page.send("workflow.eta.theme", { theme: "paper" });
     for (const key of ["bg", "title", "strong"]) assert.strictEqual(page.vars["--" + key], themes.paper[key], key);

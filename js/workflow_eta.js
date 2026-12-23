@@ -21,7 +21,7 @@ function workflowConfidenceLevel(p) {
     return strong && !weak ? 4 : 3;
 }
 
-const UI_SCALE_MIN = 0.5;
+const UI_SCALE_MIN = 0.125;
 const UI_SCALE_MAX = 3;
 const UI_SCALE_PRESETS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3];
 function normalizeWorkflowUIScale(value) {
@@ -99,9 +99,16 @@ function workflowBarAnimation(value) { return Object.hasOwn(WORKFLOW_BAR_ANIMATI
 let workflowAnimationFrame = 0;
 let workflowLastFrame = 0;
 const workflowReducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
+// Nodes 2.0 (setting Comfy.VueNodes.Enabled) renders node bodies with the Vue/DOM engine and skips canvas drawing:
+// drawNode() returns early, so onDrawForeground never runs and the canvas display below is dead under it. The mode
+// can be toggled while the page is open, so it is feature-detected at call time via the LiteGraph global.
+function workflowVueRenderer() {
+    try { return globalThis.LiteGraph?.vueNodesMode === true; } catch { return false; }
+}
 function workflowCanAnimate() {
+    // Under Nodes 2.0 the canvas progress bar is never drawn: skip the requestAnimationFrame work entirely.
     return connected && latest.state === "running" && !globalThis.document?.hidden && !workflowReducedMotion?.matches &&
-        [...displays].some(node => !node.flags?.collapsed && workflowBarAnimation(node.properties?.bar_animation) !== "static");
+        !workflowVueRenderer() && [...displays].some(node => !node.flags?.collapsed && workflowBarAnimation(node.properties?.bar_animation) !== "static");
 }
 function scheduleWorkflowBarAnimation() {
     if (!workflowAnimationFrame && workflowCanAnimate() && typeof requestAnimationFrame === "function") {
@@ -387,7 +394,7 @@ function openWorkflowETASettings(node) {
     const scaleLabel = make("label"); scaleLabel.style.cssText = "display:block;margin-bottom:8px";
     const scaleText = make("span", "Scale UI");
     const percentage = make("output"); percentage.style.cssText = "float:right;font-variant-numeric:tabular-nums";
-    const scale = make("input"); scale.type = "range"; scale.min = "0.5"; scale.max = "3"; scale.step = "0.05";
+    const scale = make("input"); scale.type = "range"; scale.min = "0.125"; scale.max = "3"; scale.step = "0.05";
     scale.value = String(normalizeWorkflowUIScale(node.properties.ui_scale)); scale.style.cssText = "width:100%;margin:8px 0 22px";
     scale.setAttribute("aria-label", "Scale UI");
     percentage.textContent = Math.round(Number(scale.value) * 100) + "%";
@@ -531,7 +538,7 @@ function updateWorkflowETA(payload) {
     if (typeof payload.copy_to_log === "boolean") applyWorkflowCopyToLog(payload.copy_to_log);
     workflowWatchDialog?._workflowRender?.();
     revision++;
-    for (const node of displays) node.setDirtyCanvas(true, false);
+    for (const node of displays) { node.setDirtyCanvas(true, false); syncWorkflowDOMWidget(node); }
     scheduleWorkflowBarAnimation();
 }
 
@@ -541,6 +548,171 @@ function formatWorkflowDuration(value) {
     if (n < 60) return n + " s";
     if (n < 3600) return Math.floor(n / 60) + "m " + (n % 60) + "s";
     return Math.floor(n / 3600) + "h " + Math.floor((n % 3600) / 60) + "m";
+}
+
+// Sampler-level live estimate for the node executing right now (payload: current_node_eta).
+// Shown next to the workflow total so the two can be compared directly against the server
+// log's own progress bar, which estimates the same sampling steps.
+function workflowNodeEtaText(p) {
+    const ne = p && p.current_node_eta;
+    if (!ne || p.state !== "running") return "";
+    const name = ne.class || (ne.host ? "subgraph #" + ne.host : null);
+    if (!name) return "";
+    let text = name + " (#" + ne.node + ")";
+    if (ne.max && Number.isFinite(ne.value)) text += " · " + ne.value + "/" + ne.max;
+    if (Number.isFinite(ne.remaining)) text += " · ≈ " + formatWorkflowDuration(ne.remaining);
+    if (Number.isFinite(ne.pending) && ne.pending > 0) text += " · waiting " + formatWorkflowDuration(ne.pending);
+    return text;
+}
+
+// Queue-depth projection (payload: queue): prompts waiting behind the running one.
+// projected is the "all done from now" time when every queued prompt could be priced;
+// otherwise the count of prompts the tracker could not price is shown.
+function workflowQueueText(p) {
+    const q = p && p.queue;
+    if (!q || !q.pending) return "";
+    let text = q.pending + " queued";
+    if (Number.isFinite(q.projected)) text += " · all ≈ " + formatWorkflowDuration(q.projected);
+    else if (q.unpriced) text += " · " + q.unpriced + " unpriced";
+    return text;
+}
+
+// ---------------------------------------------------------------- Nodes 2.0 display
+// Under Nodes 2.0 the same information the canvas draws is shown as a compact DOM widget through ComfyUI's own
+// addDOMWidget API (the frontend exposes it on LGraphNode; older frontends do not have it and keep the
+// canvas-only behaviour). The layout mirrors the browser panel (/workflow/eta/panel): state, big ETA value with
+// its uncertainty prefixes, finish/elapsed, node counts, confidence with the timing caveat, and a progress bar.
+const WORKFLOW_DOM_WIDGET_NAME = "workflow_eta";
+const WORKFLOW_DOM_WIDGET_HEIGHT = 188;
+// The browser panel uses darker confidence colours on the paper theme for contrast; the widget mirrors it.
+const WORKFLOW_CONFIDENCE_COLORS_LIGHT = ["#c62828", "#d84315", "#8a6d00", "#2e7d32", "#1b5e20"];
+const WORKFLOW_CONFIDENCE_LABELS = ["Partial estimate · incomplete history", "Estimated · provisional", "Estimated", "Learned · some weak tiers", "Learned from history"];
+
+function buildWorkflowDOMWidget() {
+    const make = (tag, css) => {
+        const element = globalThis.document.createElement(tag);
+        if (css) element.style.cssText = css;
+        return element;
+    };
+    const root = make("div", "display:flex;flex-direction:column;gap:5px;box-sizing:border-box;height:100%;padding:10px 14px;border:1px solid;border-radius:10px;overflow:hidden;font:12px system-ui,sans-serif");
+    const header = make("div", "display:flex;justify-content:space-between;gap:10px;white-space:nowrap;overflow:hidden;font-size:11px");
+    const state = make("span", "font-weight:700");
+    const label = make("span", "opacity:.8;overflow:hidden;text-overflow:ellipsis");
+    header.append(state, label);
+    const main = make("div", "font-size:30px;font-weight:700;line-height:1.1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis");
+    const row = () => make("div", "display:flex;justify-content:space-between;gap:12px;white-space:nowrap;overflow:hidden;font-size:12px");
+    const timings = row(), finish = make("span"), elapsed = make("span");
+    timings.append(finish, elapsed);
+    const nodeeta = make("div", "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px");
+    const progress = row(), nodes = make("span"), cold = make("span");
+    progress.append(nodes, cold);
+    const confidence = make("div", "display:flex;justify-content:space-between;gap:12px;white-space:nowrap;overflow:hidden;font-size:11px");
+    const confidenceText = make("span", "font-weight:600"), message = make("span", "overflow:hidden;text-overflow:ellipsis;min-width:0");
+    confidence.append(confidenceText, message);
+    const bar = make("div", "height:8px;border-radius:4px;overflow:hidden;flex-shrink:0");
+    const fill = make("div", "height:100%;width:0%;border-radius:4px");
+    bar.append(fill);
+    root.append(header, main, timings, nodeeta, progress, confidence, bar);
+    return { root, state, label, main, finish, elapsed, nodeeta, nodes, cold, confidenceText, message, bar, fill };
+}
+
+function paintWorkflowDOMWidget(node) {
+    const view = node._workflowDOMWidget;
+    if (!view?.root) return;
+    try {
+        const p = latest;
+        const themeKey = workflowThemeKey(node.properties?.theme);
+        const theme = workflowTheme(node);
+        const palette = themeKey === "paper" ? WORKFLOW_CONFIDENCE_COLORS_LIGHT : WORKFLOW_CONFIDENCE_COLORS;
+        const running = p.state === "running", done = p.state === "done", abort = p.state === "aborted";
+        view.root.style.background = theme.bg;
+        view.root.style.borderColor = theme.track;
+        view.root.style.color = theme.text;
+        view.bar.style.background = theme.track;
+        view.state.textContent = !connected ? "Disconnected" : done ? "Completed" : abort ? "Stopped / failed" : running ? "Workflow running" : "Ready";
+        view.state.style.color = !connected ? theme.warning : abort ? theme.danger : theme.accent;
+        view.label.textContent = done ? "Total duration" : p.lower_bound ? "Known-time subtotal · missing work excluded" : "Estimated remaining time";
+        const remaining = Number.isFinite(p.remaining) ? p.remaining : null;
+        let main;
+        if (!connected) main = "—";
+        else if (done) main = formatWorkflowDuration(p.elapsed);
+        else if (abort) main = "Stopped";
+        else if (!running) main = "—";
+        else if (p.lower_bound && Number.isFinite(p.low) && Number.isFinite(p.high) && p.high > p.low) main = "≥ " + formatWorkflowDuration(p.low) + " … " + formatWorkflowDuration(p.high);
+        else if (remaining === null || (remaining === 0 && !p.eta_detail)) main = "Estimating…";
+        else main = (p.lower_bound ? "Known ≥ " : "≈ ") + formatWorkflowDuration(remaining);
+        view.main.textContent = main;
+        view.main.style.color = done ? (themeKey === "paper" ? "#806000" : "#ffe066") : theme.strong;
+        const finishAt = connected && running && remaining > 0 && Number.isFinite(p.finish_ts) ? new Date(p.finish_ts * 1000).toLocaleTimeString() : null;
+        view.finish.textContent = finishAt ? "Finish " + (p.lower_bound ? "known ≈ " : "≈ ") + finishAt : "Finish —";
+        view.finish.style.color = theme.muted;
+        view.elapsed.textContent = "Elapsed " + (running || done || abort ? formatWorkflowDuration(p.elapsed) : "—");
+        view.elapsed.style.color = theme.strong;
+        const nodeEtaText = workflowNodeEtaText(p);
+        view.nodeeta.textContent = nodeEtaText ? "Current: " + nodeEtaText : "";
+        view.nodeeta.style.color = theme.muted;
+        view.nodeeta.style.display = nodeEtaText ? "" : "none";
+        const queueText = workflowQueueText(p);
+        view.nodes.textContent = (running || done ? (p.nodes_done ?? 0) + " / " + (p.nodes_total ?? 0) + " nodes · " + (p.nodes_cached ?? 0) + " cached" : "No connections required") + (queueText ? " · " + queueText : "");
+        view.nodes.style.color = theme.text;
+        view.cold.textContent = running ? (p.cold ? "Cold start" : "Warm start") : "";
+        view.cold.style.color = theme.muted;
+        const level = workflowConfidenceLevel(p);
+        view.confidenceText.textContent = level < 0 ? "" : WORKFLOW_CONFIDENCE_EMOJIS[level] + " " + WORKFLOW_CONFIDENCE_LABELS[level];
+        if (level >= 0) view.confidenceText.style.color = palette[level];
+        view.message.textContent = running ? (p.eta_detail?.timing_message || "") : "";
+        view.message.style.color = theme.muted;
+        const fraction = done ? 1 : running && Number.isFinite(p.fraction) ? Math.max(0, Math.min(.99, p.fraction)) : 0;
+        view.fill.style.width = Math.round(100 * fraction) + "%";
+        view.fill.style.background = level >= 0 ? palette[level] : theme.accent;
+    } catch (error) {
+        console.debug("[workflow-eta] Nodes 2.0 display update failed", error);
+    }
+}
+
+function createWorkflowDOMWidget(node) {
+    try {
+        if (typeof node.addDOMWidget !== "function") return;  // frontend too old for DOM widgets
+        const view = buildWorkflowDOMWidget();
+        const widget = node.addDOMWidget(WORKFLOW_DOM_WIDGET_NAME, "custom", view.root, {
+            hideOnZoom: false,  // stay visible when zoomed out, like the canvas display
+            getMinHeight: () => Math.round(WORKFLOW_DOM_WIDGET_HEIGHT * normalizeWorkflowUIScale(node.properties?.ui_scale))
+        });
+        widget.serialize = false;
+        if (widget.options) widget.options.serialize = false;  // never enter widgets_values
+        node._workflowDOMWidget = { widget, ...view };
+        paintWorkflowDOMWidget(node);
+    } catch (error) {
+        console.debug("[workflow-eta] Nodes 2.0 display unavailable", error);
+    }
+}
+
+function destroyWorkflowDOMWidget(node) {
+    const view = node._workflowDOMWidget;
+    if (!view?.widget) return;
+    node._workflowDOMWidget = null;
+    try {
+        // Unregister the way the engine does when a node is removed. `hidden` makes isVisible() false so a stale
+        // re-registration (the engine chains onAdded hooks per DOM widget) can never render the discarded element.
+        const widgets = node.widgets;
+        if (Array.isArray(widgets)) {
+            const index = widgets.indexOf(view.widget);
+            if (index !== -1) widgets.splice(index, 1);
+        }
+        view.widget.hidden = true;
+        view.widget.onRemove?.();
+    } catch (error) {
+        console.debug("[workflow-eta] could not remove the Nodes 2.0 display", error);
+    }
+}
+
+function syncWorkflowDOMWidget(node) {
+    const vue = workflowVueRenderer();
+    const view = node._workflowDOMWidget;
+    const mounted = Boolean(view?.widget && (node.widgets?.includes?.(view.widget) ?? true));
+    if (vue && !mounted) { createWorkflowDOMWidget(node); return; }
+    if (!vue && mounted) { destroyWorkflowDOMWidget(node); return; }
+    if (vue && mounted) paintWorkflowDOMWidget(node);
 }
 
 async function restoreWorkflowETA() {
@@ -583,12 +755,14 @@ app.registerExtension({
             }
             onAdded() {
                 displays.add(this); this.setDirtyCanvas(true, false); scheduleWorkflowBarAnimation();
+                syncWorkflowDOMWidget(this);
                 reportWorkflowETATheme(this);
                 if (typeof queueMicrotask === "function") queueMicrotask(() => { this._workflowRestoring = false; });
             }
             onRemoved() {
                 if(workflowWatchDialog?._workflowOwner===this)workflowWatchDialog.close();
                 displays.delete(this);
+                destroyWorkflowDOMWidget(this);
                 this._workflowSettingsDialog?.close();
                 this._workflowLogCache=null;
             }
@@ -646,6 +820,7 @@ app.registerExtension({
                 const theme = workflowTheme(this);
                 this.color = theme.title; this.bgcolor = theme.bg;
                 this.setDirtyCanvas(true, true);
+                paintWorkflowDOMWidget(this);
                 reportWorkflowETATheme(this);
                 this.graph?.change?.();
             }
@@ -745,6 +920,7 @@ app.registerExtension({
                 if (this.setSize) this.setSize(size); else this.size = size;
                 this.setDirtyCanvas(true, false);
                 this._workflowRestoring = false;
+                paintWorkflowDOMWidget(this);
                 reportWorkflowETATheme(this);
             }
             onPropertyChanged(name, value) {
@@ -758,7 +934,12 @@ app.registerExtension({
             getExtraMenuOptions(_, options) {
                 const current = normalizeWorkflowUIScale(this.properties?.ui_scale);
                 options.push({ content: "Settings…", callback: () => openWorkflowETASettings(this) });
-                options.push({ content: this.properties.logs_visible ? "Hide detailed data" : "Show detailed data", callback: () => this.setWorkflowLogVisible(!this.properties.logs_visible) });
+                // Detailed data is canvas-only; under Nodes 2.0 it would toggle a panel that is never drawn.
+                if (!workflowVueRenderer()) {
+                    options.push({ content: this.properties.logs_visible ? "Hide detailed data" : "Show detailed data", callback: () => this.setWorkflowLogVisible(!this.properties.logs_visible) });
+                }
+                // The canvas header buttons are not reachable under Nodes 2.0; the menu works in both modes.
+                options.push({ content: "Open ETA panel", callback: () => openWorkflowETABrowserPanel() });
                 options.push({
                     content: "Scale UI · " + Math.round(current * 100) + "%",
                     submenu: { options: UI_SCALE_PRESETS.map(scale => ({
@@ -879,11 +1060,14 @@ app.registerExtension({
                     Math.max(0, Math.min(.99, p.fraction)) : 0;
                 drawWorkflowProgressBar(ctx, this, theme, color, width, fraction, running);
                 if (running) scheduleWorkflowBarAnimation();
-                text(running || done ? (p.nodes_done ?? 0) + " / " + (p.nodes_total ?? 0) +
-                    " nodes · " + (p.nodes_cached ?? 0) + " cached" : "No connections required", 18, 310);
+                const queueText = workflowQueueText(p);
+                text((running || done ? (p.nodes_done ?? 0) + " / " + (p.nodes_total ?? 0) +
+                    " nodes · " + (p.nodes_cached ?? 0) + " cached" : "No connections required") + (queueText ? " · " + queueText : ""), 18, 310);
                 text(running||done||abort ? "Elapsed: "+formatWorkflowDuration(p.elapsed):"Elapsed: —",18,336,"bold 20px sans-serif",theme.strong);
                 text(running?(p.cold?"Cold start":"Warm start"):done?"Completed":abort?"Stopped":"",width-130,336,"12px sans-serif",theme.muted);
-                const label = running && p.node_class ? "Current: " + p.node_class + " (#" + p.node + ")" : "";
+                const nodeEtaText = workflowNodeEtaText(p);
+                const label = running ? (nodeEtaText ? "Current: " + nodeEtaText :
+                    p.node_class ? "Current: " + p.node_class + " (#" + p.node + ")" : "") : "";
                 ctx.font = "12px sans-serif";
                 let fitted = label;
                 while (fitted && ctx.measureText(fitted).width > width - 45) fitted = fitted.slice(0, -1);
@@ -928,7 +1112,7 @@ app.registerExtension({
         api.addEventListener("execution_start", event => updateWorkflowETA({
             state: "running", prompt_id: event.detail?.prompt_id, confidence: "lower-bound", lower_bound: true
         }));
-        api.addEventListener("reconnecting", () => { connected = false; revision++; for (const n of displays) n.setDirtyCanvas(true, false); });
+        api.addEventListener("reconnecting", () => { connected = false; revision++; for (const n of displays) { n.setDirtyCanvas(true, false); syncWorkflowDOMWidget(n); } });
         api.addEventListener("reconnected", () => {
             connected = true;
             updateWorkflowETA({ state: "idle" });

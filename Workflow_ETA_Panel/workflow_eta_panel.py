@@ -18,7 +18,7 @@ except ImportError:
     raise SystemExit('PySide6 is required. On CachyOS/Arch: sudo pacman -S pyside6\nThen run this app with the same Python used by install.py.')
 from panel_model import Snapshot,server_url,server_port,THEMES,DEFAULT_THEME,MAX_REPLY
 
-VERSION='0.1.4'
+VERSION='0.1.5'
 class StatusPoller(QObject):
     received=Signal(dict)
     failed=Signal(str)

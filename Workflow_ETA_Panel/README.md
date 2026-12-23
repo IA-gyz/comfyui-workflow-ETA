@@ -1,6 +1,6 @@
-# Workflow ETA Panel v0.1.4
+# Workflow ETA Panel v0.1.5
 
-A movable desktop companion for the Workflow ETA ComfyUI extension, designed for KDE Plasma and Wayland. The panel reads the same status and timing history used by the ComfyUI node; it does not create another estimator or start/stop generations.
+A movable desktop companion for the Workflow ETA ComfyUI extension, designed for KDE Plasma and Wayland. The panel reads the same status and timing history used by the ComfyUI node; it does not create another estimator or start/stop generations. The node line shows the executing node's live sampler estimate (step value, remaining, wait time, including subgraph internals), and the counts line appends the queue projection (`N queued · all ≈ T`) when prompts wait behind the running one.
 
 ## Requirements (CachyOS / Arch Linux)
 

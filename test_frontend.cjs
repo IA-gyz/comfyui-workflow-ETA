@@ -9,13 +9,21 @@ const api = {
     async fetchApi() { return { ok: true, json: async () => ({ state: "idle" }) }; }
 };
 class LGraphNode {
-    constructor() { this.flags = {}; }
+    constructor() { this.flags = {}; this.widgets = []; }
     setDirtyCanvas() {}
+    addCustomWidget(widget) { this.widgets.push(widget); }
+    // Mirrors the frontend LGraphNode.addDOMWidget: registers a widget on the node and returns it.
+    addDOMWidget(name, type, element, options = {}) {
+        const widget = { name, type, element, options, id: name + "-" + this.widgets.length, hidden: false,
+            onRemove() { this.removed = true; } };
+        this.addCustomWidget(widget);
+        return widget;
+    }
 }
 const motionPreference = {matches:false,addEventListener(){}};
 const openedWindows = [];
 const strokeRects = [];
-const sandbox = { AbortController, window: { open: (url, name, feats) => { openedWindows.push([url, name, feats]); } }, matchMedia:()=>motionPreference, document: {hidden:false,addEventListener(){}}, app, api, LGraphNode, LiteGraph: { registerNodeType(n, C) { NodeType = C; } }, console, Date };
+const sandbox = { AbortController, window: { open: (url, name, feats) => { openedWindows.push([url, name, feats]); } }, matchMedia:()=>motionPreference, document: {hidden:false,addEventListener(){}}, app, api, LGraphNode, LiteGraph: { registerNodeType(n, C) { NodeType = C; }, vueNodesMode: false }, console, Date };
 vm.createContext(sandbox);
 vm.runInContext(fs.readFileSync(__dirname + "/js/workflow_eta.js", "utf8").replace(/^import .*;\n/gm, ""), sandbox);
 NodeType = class extends LGraphNode {};
@@ -46,6 +54,29 @@ node.onDrawForeground(ctx);
 assert(labels.includes("≈ 1m 5s"));
 assert(labels.includes("2 / 8 nodes · 4 cached"));
 assert(labels.includes("Current: KSampler (#6)"));
+// The sampler-level live estimate extends the Current line when present; without it, behaviour is unchanged.
+emit("workflow.eta", {state:"running", remaining:65, finish_ts:Date.now()/1000+65, elapsed:3,
+    confidence:"estimated", fraction:.05, nodes_done:2, nodes_total:8, nodes_cached:4,
+    node:"6", node_class:"KSampler", cold:true,
+    current_node_eta:{node:"6", class:"KSampler", value:12, max:20, step:0.5, remaining:4.2, pending:null}});
+labels.length=0;
+node.onDrawForeground(ctx);
+assert(labels.includes("Current: KSampler (#6) · 12/20 · ≈ 5 s"), "sampler live estimate on the Current line: "+labels.filter(l=>String(l).includes("Current:")));
+assert.strictEqual(vm.runInContext("workflowNodeEtaText({state:'running',current_node_eta:{node:'9',host:'2',max:10,value:3,remaining:2}})",sandbox),
+    "subgraph #2 (#9) · 3/10 · ≈ 2 s", "subgraph internals are named by their host");
+// Queue projection extends the nodes line while prompts wait behind the running one, and clears otherwise.
+emit("workflow.eta", {state:"running", remaining:65, finish_ts:Date.now()/1000+65, elapsed:3,
+    confidence:"estimated", fraction:.05, nodes_done:2, nodes_total:8, nodes_cached:4,
+    node:"6", node_class:"KSampler", cold:true, queue:{pending:3, projected:4500, unpriced:0}});
+labels.length=0;
+node.onDrawForeground(ctx);
+assert(labels.includes("2 / 8 nodes · 4 cached · 3 queued · all ≈ 1h 15m"), "queue projection on the canvas: "+labels.filter(l=>String(l).includes("nodes ·")));
+emit("workflow.eta", {state:"running", remaining:65, finish_ts:Date.now()/1000+65, elapsed:3,
+    confidence:"estimated", fraction:.05, nodes_done:2, nodes_total:8, nodes_cached:4,
+    node:"6", node_class:"KSampler", cold:true});
+labels.length=0;
+node.onDrawForeground(ctx);
+assert(labels.includes("2 / 8 nodes · 4 cached"), "queue text clears when the payload has none");
 emit("reconnecting");
 labels.length=0;
 node.onDrawForeground(ctx);
@@ -177,6 +208,8 @@ restored.onPropertyChanged("ui_scale", NaN);
 assert(restored.properties.ui_scale === 1);
 restored.setWorkflowUIScale(99);
 assert(restored.properties.ui_scale === 3);
+restored.setWorkflowUIScale(0.01);
+assert(restored.properties.ui_scale === 0.125, "scale clamps to the 12.5% minimum: " + restored.properties.ui_scale);
 // litegraph configure() assigns size before properties and fires onPropertyChanged per property
 const loaded = new NodeType();
 loaded.onNodeCreated();
@@ -620,3 +653,104 @@ sandbox.fitTestValue='x'.repeat(200000);
 const fitted=vm.runInContext('workflowWatchFit(fitTestContext,fitTestValue,100)',sandbox);
 assert(fitted.endsWith('…') && fitted.length<=17 && fitMeasurements<20 && largestFitInput<=2048);
 console.log('PASS: long watched values use bounded text measurement without quadratic substring churn');
+
+// ---------------------------------------------------------------- Nodes 2.0 compatibility
+// Classic mode must never create the DOM widget; Nodes 2.0 mode swaps the canvas display for a compact
+// DOM widget and exposes the panel through the context menu (the canvas header buttons are unreachable there).
+const vueTestNode = new NodeType(); vueTestNode.onNodeCreated(); vueTestNode.onAdded();
+emit("workflow.eta", { state: "running", remaining: 65, elapsed: 3, confidence: "estimated", fraction: .4 });
+assert(!(vueTestNode.widgets || []).some(w => w.name === "workflow_eta"), "no DOM widget in classic mode");
+assert.strictEqual(vm.runInContext("workflowCanAnimate()", sandbox), true, "bar animation runs in classic mode");
+sandbox.LiteGraph.vueNodesMode = true;
+assert.strictEqual(vm.runInContext("workflowCanAnimate()", sandbox), false, "bar animation pauses under Nodes 2.0");
+const vueFrames = []; sandbox.requestAnimationFrame = callback => { vueFrames.push(callback); return vueFrames.length; };
+emit("workflow.eta", { state: "running", remaining: 65, finish_ts: Date.now() / 1000 + 65, elapsed: 3,
+    confidence: "learned", tiers: { "node-exact": 2 }, fraction: .4, nodes_done: 2, nodes_total: 8, nodes_cached: 1, cold: true });
+assert.strictEqual(vueFrames.length, 0, "no requestAnimationFrame work under Nodes 2.0");
+const vueWidget = (vueTestNode.widgets || []).find(w => w.name === "workflow_eta");
+assert(vueWidget && vueWidget.element, "DOM widget created under Nodes 2.0");
+assert(vueWidget.serialize === false && vueWidget.options.serialize === false, "widget never serialized into widgets_values");
+const view = vueTestNode._workflowDOMWidget;
+assert.strictEqual(view.main.textContent, "≈ 1m 5s", "big ETA value with ≈ prefix: " + view.main.textContent);
+assert.strictEqual(view.state.textContent, "Workflow running");
+assert.strictEqual(view.label.textContent, "Estimated remaining time");
+assert.strictEqual(view.nodes.textContent, "2 / 8 nodes · 1 cached");
+emit("workflow.eta", { state: "running", remaining: 65, elapsed: 3, confidence: "estimated", fraction: .4,
+    nodes_done: 2, nodes_total: 8, nodes_cached: 1, cold: true, queue: { pending: 3, projected: 4500, unpriced: 0 } });
+assert.strictEqual(view.nodes.textContent, "2 / 8 nodes · 1 cached · 3 queued · all ≈ 1h 15m", "queue projection on the widget: " + view.nodes.textContent);
+emit("workflow.eta", { state: "running", remaining: 65, elapsed: 3, confidence: "estimated", fraction: .4,
+    nodes_done: 2, nodes_total: 8, nodes_cached: 1, cold: true, queue: { pending: 2, projected: null, unpriced: 2 } });
+assert.strictEqual(view.nodes.textContent, "2 / 8 nodes · 1 cached · 2 queued · 2 unpriced", "unpriced queue count on the widget: " + view.nodes.textContent);
+emit("workflow.eta", { state: "running", remaining: 65, elapsed: 3, confidence: "estimated", fraction: .4,
+    nodes_done: 2, nodes_total: 8, nodes_cached: 1, cold: true });
+assert.strictEqual(view.nodes.textContent, "2 / 8 nodes · 1 cached", "queue text clears when the payload has none");
+assert.strictEqual(view.cold.textContent, "Cold start");
+assert.strictEqual(view.elapsed.textContent, "Elapsed 3 s");
+assert.strictEqual(view.nodeeta.textContent, "", "no sampler line without current_node_eta");
+assert(view.nodeeta.style.display === "none" || view.nodeeta.style.display === "", "empty sampler line stays out of the layout");
+emit("workflow.eta", { state: "running", remaining: 65, elapsed: 3, confidence: "estimated", fraction: .4,
+    current_node_eta: { node: "6", class: "KSampler", value: 12, max: 20, step: 0.5, remaining: 4, pending: 3 } });
+assert.strictEqual(view.nodeeta.textContent, "Current: KSampler (#6) · 12/20 · ≈ 4 s · waiting 3 s", "sampler line with wait time: " + view.nodeeta.textContent);
+assert.strictEqual(view.nodeeta.style.display, "");
+emit("workflow.eta", { state: "running", remaining: 65, finish_ts: Date.now() / 1000 + 65, elapsed: 3,
+    confidence: "learned", tiers: { "node-exact": 2 }, fraction: .4, nodes_done: 2, nodes_total: 8, nodes_cached: 1, cold: true });
+assert.strictEqual(view.nodeeta.textContent, "", "sampler line clears when the payload has none");
+assert(view.finish.textContent.startsWith("Finish ≈ "), "finish line: " + view.finish.textContent);
+assert.strictEqual(view.confidenceText.textContent, "😄 Learned from history");
+assert.strictEqual(view.fill.style.width, "40%");
+assert.strictEqual(view.fill.style.background, "#1a9e4b");
+assert.strictEqual(view.root.style.background, vm.runInContext("WORKFLOW_ETA_THEMES.ocean.bg", sandbox));
+// Lower bound: known subtotal + provisional range wording (browser panel logic)
+emit("workflow.eta", { state: "running", remaining: 150, low: 100, high: 200, lower_bound: true, elapsed: 5, fraction: .1, confidence: "lower-bound" });
+assert.strictEqual(view.main.textContent, "≥ 1m 40s … 3m 20s", "lower-bound range: " + view.main.textContent);
+assert.strictEqual(view.label.textContent, "Known-time subtotal · missing work excluded");
+assert.strictEqual(view.confidenceText.textContent, "😞 Partial estimate · incomplete history");
+assert.strictEqual(view.fill.style.background, "#e5484d");
+assert.strictEqual(view.fill.style.width, "10%");
+// The tracker's timing caveat reaches the widget while running
+emit("workflow.eta", { state: "running", remaining: 60, elapsed: 241, confidence: "estimated", fraction: .5,
+    eta_detail: { provisional_remaining: 60, timing_message: "Sampling: provisional speed (1–2 intervals)", unpriced_nodes: [], provisional_notes: [] } });
+assert.strictEqual(view.message.textContent, "Sampling: provisional speed (1–2 intervals)");
+// Themes: paper swaps to the darker confidence palette used by the browser panel
+vueTestNode.setWorkflowETATheme("paper");
+assert.strictEqual(view.root.style.background, vm.runInContext("WORKFLOW_ETA_THEMES.paper.bg", sandbox));
+emit("workflow.eta", { state: "running", remaining: 150, low: 100, high: 200, lower_bound: true, elapsed: 5, fraction: .1, confidence: "lower-bound" });
+assert.strictEqual(view.fill.style.background, "#c62828", "paper theme uses the browser-panel confidence palette");
+vueTestNode.setWorkflowETATheme("ocean");
+// Disconnected state reaches the widget
+emit("reconnecting");
+assert.strictEqual(view.state.textContent, "Disconnected");
+assert.strictEqual(view.main.textContent, "—");
+emit("workflow.eta", { state: "idle" });
+assert.strictEqual(view.state.textContent, "Ready");
+// Context menu: panel access in both modes; the canvas-only detailed-data toggle is hidden under Nodes 2.0
+const vueMenu = []; vueTestNode.getExtraMenuOptions(null, vueMenu);
+assert(vueMenu.some(i => i.content === "Open ETA panel"), "panel item in Nodes 2.0 menu");
+assert(!vueMenu.some(i => /detailed data/i.test(i.content)), "canvas-only toggle hidden under Nodes 2.0");
+openedWindows.length = 0;
+vueMenu.find(i => i.content === "Open ETA panel").callback();
+assert(openedWindows.length === 1 && openedWindows[0][0] === "/workflow/eta/panel", "menu opens the browser panel");
+// Switching back to classic destroys the widget (no stale overlay, no classic-mode resize side effects)
+sandbox.LiteGraph.vueNodesMode = false;
+const removedWidget = vueWidget;
+emit("workflow.eta", { state: "idle" });
+assert(!(vueTestNode.widgets || []).includes(removedWidget), "widget destroyed on switch back to classic");
+assert(removedWidget.hidden === true && removedWidget.removed === true, "widget unregistered from the store");
+assert(vueTestNode._workflowDOMWidget === null);
+const classicMenu = []; vueTestNode.getExtraMenuOptions(null, classicMenu);
+assert(classicMenu.some(i => /detailed data/i.test(i.content)), "detailed-data toggle returns in classic mode");
+// Removal cleans the widget up
+vueTestNode.onRemoved();
+sandbox.LiteGraph.vueNodesMode = true;
+const vueRemovable = new NodeType(); vueRemovable.onNodeCreated(); vueRemovable.onAdded();
+assert((vueRemovable.widgets || []).some(w => w.name === "workflow_eta"), "widget exists before removal");
+vueRemovable.onRemoved();
+assert(!(vueRemovable.widgets || []).some(w => w.name === "workflow_eta") && vueRemovable._workflowDOMWidget === null, "widget removed with the node");
+// A frontend without addDOMWidget (older versions) keeps working: creation is skipped, nothing throws
+const oldFrontendNode = new NodeType(); oldFrontendNode.addDOMWidget = undefined; oldFrontendNode.onNodeCreated();
+oldFrontendNode.onAdded();
+emit("workflow.eta", { state: "idle" });
+assert(!(oldFrontendNode.widgets || []).some(w => w.name === "workflow_eta"), "no widget without the API, no crash");
+sandbox.LiteGraph.vueNodesMode = false;
+oldFrontendNode.onRemoved();
+console.log("PASS: Nodes 2.0 compatibility — compact DOM widget (values, confidence palette, paper theme, disconnected, caveat), menu panel access, mode-switch create/destroy, old-frontend containment");

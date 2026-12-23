@@ -83,6 +83,16 @@ for key, server in WORKFLOW_ETA_THEMES.items():
 assert WORKFLOW_ETA_DEFAULT_THEME == panel_model.DEFAULT_THEME == next(iter(WORKFLOW_ETA_THEMES))
 assert f'? value : "{WORKFLOW_ETA_DEFAULT_THEME}"' in script, "the node falls back to the shared default theme"
 
+# The confidence ladder palettes are one design in two places: the node (JS, canvas display and Nodes 2.0 DOM
+# widget) and the browser page. The paper theme uses the darker set on both.
+parse_palette = lambda text: [item.strip().strip('"') for item in text.split(",") if item.strip()]
+for js_name, html_name in (("WORKFLOW_CONFIDENCE_COLORS", "CONF"), ("WORKFLOW_CONFIDENCE_COLORS_LIGHT", "CONF_LIGHT")):
+    js_palette = re.search(js_name + r" = \[([^\]]*)\]", script)
+    html_palette = re.search(html_name + r"=\[([^\]]*)\]", WORKFLOW_ETA_PANEL_HTML)
+    assert js_palette and html_palette, f"palette {js_name}/{html_name} not found"
+    assert parse_palette(js_palette.group(1)) == parse_palette(html_palette.group(1)), (
+        f"node and browser page confidence palettes differ for {js_name}: {js_palette.group(1)} != {html_palette.group(1)}")
+
 # The browser page starts in the default theme before it follows the server's choice.
 ocean = WORKFLOW_ETA_THEMES[WORKFLOW_ETA_DEFAULT_THEME]
 root_vars = dict(re.findall(r"--(\w+):(#[0-9a-fA-F]{6})", WORKFLOW_ETA_PANEL_HTML.split("</style>")[0]))

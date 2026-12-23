@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory() as d:
     assert t.run.cur is original and not t.run.done
     for stamp,value in enumerate((1,6,11,16)):
         c.now=stamp;t._on_progress({'node':'2','value':value,'max':21})
-    assert t._current_remaining(t.run,t.run.cur,None,c.now)==1
+    assert abs(t._current_remaining(t.run,t.run.cur,None,c.now)-1) < 1e-9  # EMA rate carries float noise
     size=len(t.run.cur['ticks']);t._on_progress({'node':'2','value':16,'max':21})
     assert len(t.run.cur['ticks'])==size
     for value,maximum in ((float('nan'),21),(5,0),(True,21),(-1,21),(22,21)):

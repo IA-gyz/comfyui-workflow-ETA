@@ -1,11 +1,12 @@
-# Workflow ETA v0.2.36
+# Workflow ETA v0.2.37
 
-This release refines the WorkflowETA node display: Detailed Data toggle on the
-right, tooltips on the header buttons, the ETA confidence label above the color
-ladder with smileys per level, a per-theme highlight for the active node, a taller
-progress bar, and a "Copy to comfyui.log" toggle in the node settings. It also
-includes the latest dimension detection, seven themes, eight progress-bar styles
-and the previous ETA reliability fixes. The package version is v0.2.36.
+This release aligns the live estimate with the server log and prices the queue:
+it consumes ComfyUI's native `progress_state` events, reports a tqdm-style EMA
+step time as `current_node_eta` (canvas, Nodes 2.0 widget, browser panel and
+desktop panel), projects the prompts waiting behind the running one (`queue`),
+attributes subgraph internals to their host, excludes pending waits from timing,
+keeps overlapping runs tracking in the background, and adds a Nodes 2.0 DOM
+widget. The package version is v0.2.37.
 
 Automatic timing history and a live display for ComfyUI workflows.
 
@@ -155,7 +156,7 @@ The right-click **Settings…** entry provides another way to open the panel.
 ## Scale UI
 
 Right-click a Workflow ETA node and choose **Scale UI**, then select 50%, 75%,
-100%, 125%, 150%, 175%, 200%, 250% or 300%. Default is 100%.
+100%, 125%, 150%, 175%, 200%, 250% or 300%. Default is 100%. The settings dialog's Scale slider also accepts manual values down to 12.5%.
 The display contents scale uniformly and the node resizes proportionally,
 including any extra space added through manual resizing. ComfyUI's native
 node title and context menu retain their normal canvas styling.
@@ -235,6 +236,111 @@ recently loaded or changed node decides. The request is validated against the se
 themes, so it is not restricted to local clients. The three palette tables (`js/workflow_eta.js`,
 `Workflow_ETA_Panel/panel_model.py`, `workflow_eta_tracker.py`) are kept identical by
 `test_panel_contract.py`.
+
+## Nodes 2.0 compatibility
+
+ComfyUI's Nodes 2.0 renderer (setting `Comfy.VueNodes.Enabled`, the "Modern Node Design"
+toggle in the Comfy menu) draws node bodies with the Vue/DOM engine and skips canvas drawing
+entirely, so the canvas display described above is never drawn while it is enabled. The pack
+adapts automatically: the mode is detected at runtime through `LiteGraph.vueNodesMode`, so
+toggling the setting — including the onboarding tour that can enable it — works without a
+reload.
+
+- A compact **DOM widget** (ComfyUI's `addDOMWidget` API) takes over the information display:
+  run state, the big ETA value with its uncertainty prefixes (`≈`, `Known ≥`, `≥ low … high`),
+  finish and elapsed times, node/cached counts, the confidence emoji with the tracker's timing
+  caveat, and a progress bar. It follows the node theme (including the browser panel's darker
+  confidence colours on the Paper theme) and the Scale UI setting (widget height).
+- **Settings…**, the **Scale UI** presets and **Open ETA panel** stay reachable through the
+  node's context menu, which works in both renderers. The canvas header buttons (browser panel,
+  desktop panel, settings gear) are only reachable in classic mode; under Nodes 2.0 the browser
+  panel is opened from the menu instead. The "Show/Hide detailed data" toggle is canvas-only and
+  hidden under Nodes 2.0.
+- The progress-bar animation loop is paused under Nodes 2.0 (the canvas bar is never drawn
+  there), and the widget's bar is static.
+- Frontends without `addDOMWidget` (older ComfyUI versions) simply keep the canvas-only display:
+  no widget is created and nothing changes.
+
+Classic mode behaviour is unchanged — the DOM widget only exists while Nodes 2.0 is enabled and
+is destroyed when switching back. Known gaps under Nodes 2.0: the desktop panel has no menu
+entry (browser panel only), the widget appears/disappears on the next status event after an
+idle mode switch, and the widget area selects the node on click (drag the node from its title
+or body like any ComfyUI node).
+
+## Native progress integration
+
+The server log's own progress bar (tqdm) estimates sampling time accurately from the first
+measured step, while this pack used to diverge from it afterwards. The pack now consumes the
+same underlying data — the native `progress_state` WebSocket event, which the server sends on
+every node start/update/finish/pending — and fixes the places where the two estimates
+diverged:
+
+- **Live rate from the first interval, smoothed like tqdm.** With 1–2 measured step
+  intervals the pack now uses the measured rate instead of the historical per-step guess,
+  matching the server log's estimate from the first step onwards. From the first interval
+  onwards the live rate is a tqdm-compatible EMA (smoothing 0.3) of step time — the same
+  estimator the server log's progress bar reports — so the two stay aligned as steps
+  arrive. Recorded per-node history keeps the median of completed nodes (robust training
+  data). The confidence tier stays conservative (still "provisional") until 3+ intervals
+  exist.
+- **Waiting is not work.** Nodes that go pending (lazy `check_lazy_status` inputs, staged
+  blocks) drop out of the `progress_state` snapshot; the pack detects that transition and
+  excludes the wait from the node's duration, its first-step startup projection and the
+  historical prediction countdown. The sampler-level display shows the current wait time.
+- **Subgraph internals are attributed, not unknown.** Nodes created by subgraph expansion
+  are not in the client graph, but `progress_state` carries their `parent_node_id` /
+  `real_node_id`. They are now mapped to their host node: no false "graph incomplete"
+  lower bound, their time is attributed to the host's record (learned for future runs), and
+  while they run the ETA shows the whole-host prediction minus what the host has spent.
+  On a graph's first run the host has no history, so the estimate stays a lower bound that
+  uses the internal sampler's live steps.
+- **Sampler-level live estimate.** The status payload carries `current_node_eta` (node,
+  class, value/max, step time, remaining, pending wait). The canvas "Current:" line, the
+  Nodes 2.0 DOM widget, the browser panel and the desktop panel show it next to the
+  workflow total, so the per-node estimate can be compared directly with the server log.
+- **Queue-depth projection.** The status payload carries `queue`
+  (`{pending, projected, unpriced}`) for the prompts waiting behind the running one: each
+  pending prompt is priced with the same whole-graph-signature history the run-level prior
+  uses (cold/warm against current model residency), and `projected` is the "all done from
+  now" time — the running prompt's remaining plus the queued predictions. The canvas nodes
+  line, the Nodes 2.0 widget, the browser panel and the desktop panel show
+  `N queued · all ≈ T` (or the unpriced count when a prompt could not be priced). Pricing
+  is capped at 25 prompts per queue change, cached until the queue changes, and the cache
+  is invalidated whenever a run is recorded.
+- **Whole-run prior fixes.** The graph-level prior floor (v0.2.34) no longer applies once
+  cache pruning has happened (the prior predates it), and raising the total no longer
+  clears the lower-bound flag while nodes are still unpriced.
+- **Overlapping runs.** When a new prompt starts while a previous one is still in flight
+  (possible with async nodes), the previous run is kept tracking in the background instead
+  of being discarded: it keeps its own timing, records its history on completion, and is
+  promoted to primary if the foreground run ends. Only the primary run is pushed to the
+  displays; the background set is capped at 16 runs.
+
+## Mid-run model churn (v0.2.37)
+
+ComfyUI can evict and reload models in the middle of a graph (a second loader under
+VRAM pressure displaces the first one's weights), and that reloading was invisible to
+the estimate. The extension already wrapped `load_models_gpu` to time every load; it
+now uses those observations in two ways:
+
+- **Node-boundary residency re-check.** When a node finishes, pending nodes are
+  reclassified against what this run has actually loaded: a pending node whose model
+  literals were loaded this run becomes warm (its loader ran first — this fixes the
+  first-run overestimate when a run starts with nothing resident), and a pending node
+  whose models were never loaded this run while offloaded bytes grew since run start
+  is demoted to cold and re-predicted from cold history. The demotion is a heuristic:
+  the runtime exposes residency as (class, size), not filenames, so eviction cannot
+  be attributed per model, and a model loaded early then evicted later stays warm here.
+  RAM swapping is not inferred — it slows runs without changing what is resident, and
+  history learns it.
+- **Live load correction.** A warm-predicted node whose graph carries model literals
+  gets the observer-measured `load_models_gpu` seconds added back to its remaining
+  time: the warm prediction was learned from runs without loads, so a reload it pays
+  mid-graph is time the prediction never accounted for. Cold predictions already
+  include loading, the measured-step (EMA) branch estimates compute only, and
+  model-free nodes are excluded because their every-run load is inside their recorded
+  history. Any reload a node actually pays is therefore corrected live, even when the
+  re-check above could not attribute the eviction in advance.
 
 ## WorkflowETAHistory and limitations
 
@@ -316,10 +422,10 @@ the browser console should show "display ready".
 
 ## Remaining limitations
 
-The tracker follows one active node at a time; concurrent asynchronous execution
-does not have independent timers. Expansion definitions are not recovered from
-ComfyUI DynamicPrompt. Discovered nodes contribute live progress but cannot be
-forecast in advance or recorded with accurate signatures while metadata is unknown.
+Overlapping runs each keep their own timing, but only the most recent run is displayed;
+backgrounded runs record silently. Subgraph internals are attributed to their host via
+the server's progress_state mapping, but on a graph's first run they cannot be forecast
+in advance (the host has no history) and are not recorded with their own signatures.
 Repeated Detailer passes use whole-node history; progress alone cannot predict
 an unknown number of future passes. Cold/warm state remains a residency heuristic.
 Prepared signatures are fixed per run; runtime mutations and hidden custom-node

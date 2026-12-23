@@ -15,6 +15,19 @@ def duration(value):
     seconds=math.ceil(value);hours,rest=divmod(seconds,3600);minutes,seconds=divmod(rest,60)
     return f'{hours}h {minutes:02d}m' if hours else f'{minutes}m {seconds:02d}s' if minutes else f'{seconds}s'
 
+def queue_text(p):
+    """Queue-depth line: pending prompts behind the running one, priced when known."""
+    q=p.get('queue') if isinstance(p.get('queue'),dict) else {}
+    pending=number(q.get('pending'))
+    if not pending:return ''
+    text=f' · {int(pending)} queued'
+    projected=number(q.get('projected'))
+    if projected is not None:text+=' · all ≈ '+duration(projected)
+    else:
+        unpriced=number(q.get('unpriced'))
+        if unpriced:text+=f' · {int(unpriced)} unpriced'
+    return text
+
 def server_url(text):
     try:
         parts=urlsplit(text.strip())
@@ -48,7 +61,7 @@ THEMES={
 # test_panel_contract.py fails if the two or PANEL_FIELDS drift from what the extension really sends.
 SUPPORTED_SCHEMA=1
 PANEL_FIELDS=('state','prompt_id','log_session','elapsed','remaining','expected_total','expected_total_incomplete',
-    'start_ts','finish_ts','lower_bound','confidence','node','node_class','nodes_done','nodes_total','nodes_cached','fraction','cold','eta_detail','theme')
+    'start_ts','finish_ts','lower_bound','confidence','node','node_class','nodes_done','nodes_total','nodes_cached','fraction','cold','eta_detail','theme','current_node_eta','queue')
 _VERSION_TEXT=re.compile(r'[0-9A-Za-z.+-]{1,24}')
 
 def valid_payload(data):
@@ -124,12 +137,25 @@ class Snapshot:
         if newer:
             badge='Panel older than extension'
             message=(extension or 'The extension')+f' sends status format {self.schema}; this panel understands {SUPPORTED_SCHEMA}. Values may be missing; update this panel to the version bundled with the extension. · '+message
-        node=str(p.get('node_class') or 'Waiting for node')+(f" · #{p['node']}" if p.get('node') is not None else '')
+        # Prefer the sampler-level live estimate: it names the executing node directly
+        # (including subgraph internals, which carry no node_class) and shows its step.
+        ne=p.get('current_node_eta') if isinstance(p.get('current_node_eta'),dict) else {}
+        if running and ne and (ne.get('class') or ne.get('host') is not None):
+            node=str(ne.get('class') or f"subgraph #{ne['host']}")+(f" · #{ne['node']}" if ne.get('node') is not None else '')
+            v=number(ne.get('value'));mx=number(ne.get('max'))
+            if v is not None and mx:node+=f" · {v:g}/{mx:g}"
+            rem=number(ne.get('remaining'))
+            if rem is not None:node+=' ≈ '+duration(rem)
+            pend=number(ne.get('pending'))
+            if pend:node+=' waiting '+duration(pend)
+        else:
+            node=str(p.get('node_class') or 'Waiting for node')+(f" · #{p['node']}" if p.get('node') is not None else '')
         count=lambda k:int(number(p.get(k)) or 0)
         fraction=number(p.get('fraction')) or 0
         return dict(online=online,stale=stale,state=state,status=status,message=message,title=title,value=value,
             badge=badge,elapsed=duration(elapsed),total=duration(total),total_title='Actual total' if done else 'Elapsed before stop' if state=='aborted' else 'Expected total',
             finish=local_date(finish),finish_short=local_date(finish,True),started=local_date(p.get('start_ts')),node=node,
-            counts=f"{count('nodes_done')} / {count('nodes_total')} nodes · {count('nodes_cached')} cached",
+            counts=(f"{count('nodes_done')} / {count('nodes_total')} nodes · {count('nodes_cached')} cached"
+                    +queue_text(p if running else {})),
             fraction=1000 if done else min(990,int(min(1.,fraction)*1000)),incomplete=incomplete,partial=partial,
             countdown=full_remaining,last_age=age,received_at=self.received_at,cold=bool(p.get('cold')),extension=extension,newer=newer,theme=self.theme)

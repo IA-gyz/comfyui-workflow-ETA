@@ -43,7 +43,7 @@ WORKFLOW_ETA_THEMES = {
 # Package version (kept equal to the README title by test_panel_contract.py) and the version of the
 # /workflow/eta/status payload contract. Raise STATUS_SCHEMA only for a change older consumers cannot
 # read (removed or re-typed fields); adding fields does not need it. The desktop panel compares it.
-WORKFLOW_ETA_VERSION = "0.2.36"
+WORKFLOW_ETA_VERSION = "0.2.37"
 # The node inspector's watched data is most of every payload but rarely changes within a run, so a push carries only the
 # parts that changed, and the complete data on the first push of a run, on completion and at least this often (seconds),
 # so a page that missed a push heals itself. The status endpoint always serves the complete data.
@@ -822,6 +822,54 @@ def _workflow_eta_progress_rates(cur):
             if b[0] > a[0] and b[1] > a[1]]
 
 
+def _workflow_eta_pending_seconds(cur, now):
+    """Time the current node spent waiting (lazy inputs, staged block) instead of working.
+
+    The server drops a node from the progress_state snapshot while it waits and puts it
+    back when it resumes; _on_progress_state records those transitions on the run."""
+    pending = cur.get("pending_total", 0.0)
+    since = cur.get("pending_since")
+    if since is not None:
+        pending += max(0.0, now - since)
+    return pending
+
+
+def _workflow_eta_work_seconds(cur, now):
+    """Wall time since the node started, minus everything it spent waiting."""
+    return max(0.0, (now - cur["t0"]) - _workflow_eta_pending_seconds(cur, now))
+
+
+# tqdm's default smoothing; the server log's progress bar reports rate = EMA(dn)/EMA(dt).
+_TQDM_SMOOTHING = 0.3
+# Queue projections price at most this many pending prompts per queue change; the rest
+# count as unpriced rather than blocking event handling on graph signatures.
+_QUEUE_PREDICTION_CAP = 25
+
+
+def _workflow_eta_ema_rate(cur):
+    """tqdm-compatible smoothed step time (seconds per unit): the server log's progress
+    bar reports rate = EMA(delta value)/EMA(delta time) with tqdm's default smoothing
+    (0.3); this returns the reciprocal of that ratio-of-EMAs, matching the pack's
+    seconds-per-unit rates. Mirroring the log's estimator keeps the sampler-level figure
+    aligned with it; tqdm's bias-correction factor cancels in the ratio, so the first
+    interval alone already yields its raw rate."""
+    ticks = list(cur["ticks"])
+    alpha = _TQDM_SMOOTHING
+    beta = 1 - alpha
+    ema_dn = ema_dt = 0.0
+    calls = 0
+    for a, b in zip(ticks, ticks[1:]):
+        dn = b[1] - a[1]
+        dt = b[0] - a[0]
+        if dn > 0 and dt > 0:
+            ema_dn = alpha * dn + beta * ema_dn
+            ema_dt = alpha * dt + beta * ema_dt
+            calls += 1
+    if not calls or ema_dn <= 0:
+        return None
+    return ema_dt / ema_dn
+
+
 # Only known single-pass sampler/scheduler interfaces are extrapolated.
 _STEP_SCHEDULERS = {"BasicScheduler", "KarrasScheduler", "ExponentialScheduler",
                     "PolyexponentialScheduler", "BetaSamplingScheduler", "VPScheduler"}
@@ -1007,6 +1055,19 @@ def _workflow_eta_pressure_bucket(machine):
     return 2
 
 
+def _workflow_eta_offloaded_bytes(machine):
+    """Total offloaded bytes in a machine snapshot, or None when unavailable."""
+    if not isinstance(machine, dict):
+        return None
+    total, seen = 0.0, False
+    for m in machine.get("models", []) or []:
+        value = m.get("offloaded_bytes") if isinstance(m, dict) else None
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            total += value
+            seen = True
+    return total if seen else None
+
+
 # ------------------------------------------------------------------ tracker
 class WorkflowETATracker:
     def __init__(self, server, history, resident_fn=None, find_prompt_fn=None, device="",
@@ -1032,6 +1093,8 @@ class WorkflowETATracker:
         self.theme = WORKFLOW_ETA_DEFAULT_THEME
         self._load_theme()
         self.run = None
+        self.backgrounded = {}  # prompt_id -> run: in-flight runs kept tracking when a newer one starts
+        self._queue_cache = None
         self.log_session = uuid.uuid4().hex
         self.log_entries = deque(maxlen=250)
         self._log_sequence = 0
@@ -1053,6 +1116,7 @@ class WorkflowETATracker:
             "execution_cached": self._on_cached,
             "executing": self._on_executing,
             "progress": self._on_progress,
+            "progress_state": self._on_progress_state,
             "execution_success": self._on_success,
             "execution_error": lambda d: self._on_abort(d, "execution_error"),
             "execution_interrupted": lambda d: self._on_abort(d, "execution_interrupted"),
@@ -1183,7 +1247,7 @@ class WorkflowETATracker:
         with self.lock:
             if self._closed:return
             self._closed=True;self._stop_event.set()
-            self.run=None;self.last_payload=None;self.last_summary=None;self.watch_baseline=None
+            self.run=None;self.backgrounded.clear();self._queue_cache=None;self.last_payload=None;self.last_summary=None;self.watch_baseline=None
             self.log_entries.clear();self._handlers.clear()
             for module,name in (('execution','get_output_data'),('comfy.model_management','load_models_gpu')):
                 wrapper=getattr(sys.modules.get(module),name,None)
@@ -1250,13 +1314,15 @@ class WorkflowETATracker:
                 return
             if event=="executed":
                 with self.lock:
-                    if self._mine(data) is not None:self._diagnostic("executed",data)
+                    matched = self._mine(data)
+                    if matched is not None:self._diagnostic("executed",data,matched)
                 return
             handler = self._handlers.get(event)
             if handler:
                 with self.lock:
-                    if event!="execution_start" and self._mine(data) is not None:
-                        self._diagnostic(event,data)
+                    matched = None if event=="execution_start" else self._mine(data)
+                    if matched is not None:
+                        self._diagnostic(event,data,matched)
                     handler(data)
         except Exception as e:
             self._log(f"tracker error on '{event}': {e!r}")
@@ -1264,7 +1330,15 @@ class WorkflowETATracker:
     def _mine(self, data):
         run = self.run
         pid = data.get("prompt_id")
-        return run if run is not None and (pid is None or pid == run.prompt_id) else None
+        if run is not None and (pid is None or pid == run.prompt_id):
+            return run
+        return self.backgrounded.get(pid) if pid is not None else None
+
+    def _find_run(self, pid):
+        run = self.run
+        if run is not None and run.prompt_id == pid:
+            return run
+        return self.backgrounded.get(pid)
 
     def _machine_snapshot(self):
         try:return self.machine_fn()
@@ -1275,12 +1349,16 @@ class WorkflowETATracker:
 
     def observe_model_management(self,pid,nid,seconds,machine):
         with self.lock:
-            run=self.run
-            if run is None or run.prompt_id!=pid:return
+            run=self._find_run(pid)
+            if run is None:return
             if nid is not None:
                 run.model_management[nid]=run.model_management.get(nid,0.)+seconds
                 if run.cur and run.cur['node']==nid and run.cur.get('first_tick') is None:
                     run.model_management_first[nid]=run.model_management_first.get(nid,0.)+seconds
+            if nid is not None:
+                run.resident_now.update(getattr(run, "model_map", {}).get(nid, ()))
+            if isinstance(machine, dict):
+                run.machine_last = machine
             self._diagnostic('model_management',{'node':nid,'seconds':seconds,'machine_after':machine,
                 'scope':'load_models_gpu call; includes loading/offloading bookkeeping, not all first-step initialization'})
 
@@ -1426,8 +1504,8 @@ class WorkflowETATracker:
         # Pending async tasks/expansions do not share the synchronous node timing
         # boundary. Keep their observed shapes, but do not calibrate scheduling time.
         with self.lock:
-            run=self.run
-            if run is not None and run.prompt_id==prompt_id:
+            run=self._find_run(prompt_id)
+            if run is not None:
                 run.runtime.pop(nid,None)
                 self._diagnostic('runtime_timing_excluded',{'node':nid,'reason':'pending task or graph expansion'})
 
@@ -1470,8 +1548,8 @@ class WorkflowETATracker:
 
     def observe_runtime_output(self,prompt_id,nid,metadata):
         with self.lock:
-            run=self.run
-            if run is None or run.prompt_id!=prompt_id:return
+            run=self._find_run(prompt_id)
+            if run is None:return
             if metadata.get('has_tensors') or metadata.get('scalar_outputs'):
                 self._diagnostic('runtime_outputs',{'node':nid,'metadata':metadata})
             if metadata.get('complete'):
@@ -1486,8 +1564,8 @@ class WorkflowETATracker:
         except ImportError:
             from workflow_eta_runtime import fingerprint
         with self.lock:
-            run=self.run
-            if run is None or run.prompt_id!=prompt_id or nid not in run.meta:return
+            run=self._find_run(prompt_id)
+            if run is None or nid not in run.meta:return
             self._diagnostic('runtime_inputs',{'node':nid,'metadata':metadata})
             if metadata.get('complete'):
                 updates=[]
@@ -1599,15 +1677,18 @@ class WorkflowETATracker:
     # --------------------------------------------------------------- events
     def _on_start(self, data):
         if self.run is not None:
-            self._discard("new run started before the previous one finished")
+            self._background(self.run, "new run started before the previous one finished")
         pid = data.get("prompt_id")
+        superseded = self.backgrounded.pop(pid, None)  # a re-queued prompt replaces its own backgrounded run
+        if superseded is not None:
+            self._log(f"run {str(pid)[:8]} backgrounded entry replaced by a re-queued execution")
         graph, outputs = self.find_prompt_fn(pid)
         resident = self.resident_fn()
         run = types.SimpleNamespace(
             prompt_id=pid, t0=self.clock(), start_ts=self.wall(), graph=graph or {}, outputs=outputs, cold_pred=not resident, runtime={}, value_dependencies=set(), runtime_machine={}, model_management={}, model_management_first={},
             resident0=resident, reach=set(), cached=set(), todo=set(), meta={}, preds={},
             node_cold={}, done=[], cur=None, samples=deque(maxlen=4096), initial=None, approximate=not graph,
-            pressure=None,
+            pressure=None, progress_state={}, host_internals=set(), resident_now=set(), machine_last=None,
         )
         run.reach = _workflow_eta_reachable(run.graph, outputs) if graph else set()
         roots=[str(value[0]) for node in run.graph.values() for key,value in (node.get('inputs') or {}).items()
@@ -1635,6 +1716,21 @@ class WorkflowETATracker:
         run.cold_pred = any(run.node_cold.get(nid, False) for nid in run.todo)
         self._announce(run)
 
+    def _workflow_eta_subgraph_host(self, run, nid):
+        """Resolve an ephemeral (subgraph-internal) node to its host in the client graph.
+
+        Nodes created by subgraph expansion are not in the client graph, but the server's
+        progress_state snapshot carries their parent/real ids. Without this mapping every
+        internal node looks like unknown work and degrades the whole ETA to a lower bound."""
+        entry = (run.progress_state or {}).get(nid)
+        if not entry:
+            return None
+        for key in ("parent_node_id", "real_node_id"):
+            candidate = entry.get(key)
+            if candidate is not None and str(candidate) != nid and str(candidate) in run.graph:
+                return str(candidate)
+        return None
+
     def _on_executing(self, data):
         run = self._mine(data)
         if run is None:
@@ -1649,12 +1745,16 @@ class WorkflowETATracker:
         if node is None:
             return
         nid = str(node)
-        run.todo.add(nid)
-        run.reach.add(nid)
-        run.cached.discard(nid)
         meta = run.meta.get(nid)
+        host = None
         if meta is None:
-            run.approximate = True  # expanded/unknown node: timed but not recorded
+            host = self._workflow_eta_subgraph_host(run, nid)
+        if host is None:
+            run.todo.add(nid)
+            run.reach.add(nid)
+            run.cached.discard(nid)
+            if meta is None:
+                run.approximate = True  # expanded/unknown node: timed but not recorded
         hist_step = None
         if meta:
             prediction = run.preds.get(nid) or {}
@@ -1667,9 +1767,9 @@ class WorkflowETATracker:
                 if not unresolved_h3 and (not video or stats["tier"] in ("node-exact", "node-few", "exact", "few")):
                     hist_step = stats["step_time"]
         run.cur = {"node": nid, "t0": now, "ticks": deque(maxlen=128), "max": 0, "hist_step": hist_step,
-                   "first_tick": None, "first_value": None, "repeated": False}
+                   "first_tick": None, "first_value": None, "repeated": False, "host": host}
         eta = self._workflow_eta(run, now)
-        label = meta[0] if meta else "?"
+        label = meta[0] if meta else (f"subgraph node of {host}" if host else "?")
         prediction = run.preds.get(nid) or {}
         self._log(f"node {nid} {label} starts; ETA {eta['remaining']:.1f}s ({eta['confidence']}; "
                   f"prediction={prediction.get('tier', 'none')}, samples={prediction.get('n', 0)})")
@@ -1699,9 +1799,34 @@ class WorkflowETATracker:
         if cur["first_tick"] is None and value > 0:
             cur["first_tick"] = now
             cur["first_value"] = value
+            cur["pending_before_first"] = _workflow_eta_pending_seconds(cur, now)
         ticks.append((now, value))
         cur["max"] = maximum
         self._push(run)
+
+    def _on_progress_state(self, data):
+        # Native per-node state snapshot: sent on every start/update/finish/pending of any
+        # node. Pending nodes are excluded from it, which makes lazy-input and staged-block
+        # waits visible: the current node drops out of the snapshot and returns on resume.
+        # Finished nodes stay in the snapshot (state "finished"), so only a missing entry
+        # while the node was running means "went pending".
+        run = self._mine(data)
+        if run is None:
+            return
+        nodes = data.get("nodes")
+        if not isinstance(nodes, dict):
+            return
+        run.progress_state = nodes
+        cur = run.cur
+        if cur is None:
+            return
+        now = self.clock()
+        if nodes.get(cur["node"]) is None:
+            if cur.get("pending_since") is None:
+                cur["pending_since"] = now
+        elif cur.get("pending_since") is not None:
+            cur["pending_total"] = cur.get("pending_total", 0.0) + max(0.0, now - cur["pending_since"])
+            cur["pending_since"] = None
 
     def _on_success(self, data):
         run = self._mine(data)
@@ -1719,15 +1844,26 @@ class WorkflowETATracker:
             except Exception as error:
                 self._log(f"history save failed; run completed: {error!r}")
             self._accuracy_log(run, total)
-            self._push(run, force=True, state="done")
+            if run is self.run:
+                self._push(run, force=True, state="done")
             self.watch_baseline = {"prompt_id":run.prompt_id,"rows":run.watch_rows,
                 "nodes":self._watch_nodes(run)}
         finally:
-            self.run = None
+            if run is self.run:
+                self.run = None
+                self._promote_next()
+            else:
+                self._pop_backgrounded(run)  # backgrounded runs finish without a display push
 
     def _on_abort(self, data, reason):
-        if self._mine(data) is not None:
+        run = self._mine(data)
+        if run is None:
+            return
+        if run is self.run:
             self._discard(reason)
+        else:
+            self._log(f"backgrounded run {str(run.prompt_id)[:8]} discarded, not recorded ({reason})")
+            self._pop_backgrounded(run)
 
     def _discard(self, reason):
         if self.run is not None:
@@ -1736,6 +1872,30 @@ class WorkflowETATracker:
             self._push(self.run, force=True, state="aborted")
         self.run = None
         self.last_models = frozenset()  # interruption makes model residency uncertain
+        self._promote_next()
+
+    def _background(self, run, reason):
+        """Keep an in-flight run tracked when a newer one starts (overlap is possible
+        with async nodes). Backgrounded runs still record their own history, but only
+        the primary run reaches the displays."""
+        self.backgrounded[run.prompt_id] = run
+        if len(self.backgrounded) > 16:
+            oldest = min(self.backgrounded.values(), key=lambda r: r.start_ts)
+            self.backgrounded.pop(oldest.prompt_id, None)
+            self._log(f"run {str(oldest.prompt_id)[:8]} dropped: too many overlapping runs")
+        self._log(f"run {str(run.prompt_id)[:8]} kept tracking in background ({reason})")
+
+    def _pop_backgrounded(self, run):
+        self.backgrounded.pop(getattr(run, "prompt_id", None), None)
+        self._promote_next()
+
+    def _promote_next(self):
+        if self.run is None and self.backgrounded:
+            promoted = max(self.backgrounded.values(), key=lambda r: r.start_ts)
+            self.backgrounded.pop(promoted.prompt_id, None)
+            self.run = promoted
+            self._log(f"run {str(promoted.prompt_id)[:8]} promoted to primary after the foreground run ended")
+            self._push(promoted, force=True)
 
     # ----------------------------------------------------------- prediction
     def _prepare(self, run, refresh_sources=True):
@@ -1763,50 +1923,8 @@ class WorkflowETATracker:
                 if shape is not None:
                     run.shape_plans[nid] = shape
         for nid in run.todo:
-            meta = run.meta.get(nid)
-            if meta:
-                prediction = self.hist.predict_node(meta[0], meta[1], run.node_cold[nid], self.device, node_id=nid, pressure=getattr(run,"pressure",None), model_key=meta[2])
-                if nid in run.step_plans and prediction["tier"] not in ("node-exact", "node-few", "exact", "few"):
-                    plan = run.step_plans[nid]
-                    scaled = self.hist.predict_sampler_steps(meta[0], plan["step_sig"], plan["steps"], run.node_cold[nid], self.device, nid, pressure=getattr(run,"pressure",None))
-                    if scaled is not None:
-                        prediction = scaled
-                if (nid in run.shape_plans and prediction["tier"] not in
-                        ("node-exact","node-few","exact","few","step-scaled")):
-                    learned = self.hist.predict_sampler_workload(meta[0], run.shape_plans[nid],
-                        run.step_plans[nid]["steps"],run.node_cold[nid],self.device,nid)
-                    if learned is not None:
-                        prediction = learned
-                    elif run.shape_plans[nid].get("frames_sig"):
-                        prediction = {"seconds":None,"low":None,"high":None,"n":0,"tier":"none"}
-                        self._log(f"node {nid}: {run.shape_plans[nid]['frames']} generated frames; insufficient matching video-length calibration; ETA is a lower bound")
-                link=(run.graph.get(nid,{}).get("inputs") or {}).get("latent_image")
-                h3=(_workflow_eta_is_link(link) and run.graph.get(str(link[0]),{}).get("class_type")=="MiniMaxH3ReferenceToVideo")
-                if h3 and nid not in run.shape_plans:
-                    prediction={"seconds":None,"low":None,"high":None,"n":0,"tier":"none"}
-                if run.shape_plans.get(nid,{}).get("frame_count_estimated"):
-                    prediction["approximate"]=True
-                if prediction["tier"] in ("node-exact","exact","node-few","few") and _workflow_eta_uncertain_video_upstream(run,nid):
-                    prediction=dict(prediction, tier={"node-exact":"node-few","exact":"few"}.get(prediction["tier"],prediction["tier"]), approximate=True)
-                    run.workload_unknown.add(nid)
-                frame_key=self._runtime_video_context(run,nid)
-                shape=run.shape_plans.get(nid,{})
-                steps=run.step_plans.get(nid,{}).get('steps')
-                if frame_key and shape.get('frames') and steps and prediction.get('tier') not in (
-                    'node-exact','node-few','exact','few','step-scaled','reference-learned','frames-learned'):
-                    projected=self.hist.predict_runtime_video_initial(meta[0],frame_key,shape.get('reference_frames') or shape['frames'],steps,run.node_cold[nid],self.device,nid)
-                    if projected is None:
-                        projected=self._project_video_history(run,nid,steps)
-                    if projected:prediction=projected
-                # Reuse an initial profile only for fully resolved static workloads.
-                if nid not in run.workload_unknown:
-                    profile=self.hist.runtime_profile(meta[0],meta[1],run.node_cold[nid],self.device,nid)
-                    if profile and profile.pop("runtime_recipe",None)==self._runtime_recipe(run,nid):prediction=profile
-                if nid not in run.step_plans:
-                    media=self._project_media_history(run,nid)
-                    if media and prediction.get('tier') not in ('node-exact','exact','runtime-exact','runtime-profile'):
-                        prediction=media
-                run.preds[nid] = prediction
+            if run.meta.get(nid):
+                run.preds[nid] = self._workflow_eta_node_prediction(run, nid)
 
         for nid,shape in run.shape_plans.items():
             if shape.get("frame_count_estimated"):
@@ -1816,6 +1934,54 @@ class WorkflowETATracker:
         run.graph_pred = self.hist.predict_run(run.graph_sig, run.cold_pred, self.device)
         run.watch_rows = _workflow_eta_watch_rows(run,workloads,self.device)
         run.watch_baseline = self.watch_baseline
+
+    def _workflow_eta_node_prediction(self, run, nid):
+        """Per-node prediction ladder; also re-run when a cold flag flips mid-run."""
+        meta = run.meta.get(nid)
+        if not meta:
+            return None
+        prediction = self.hist.predict_node(meta[0], meta[1], run.node_cold.get(nid, False), self.device, node_id=nid, pressure=getattr(run,"pressure",None), model_key=meta[2])
+        if nid in run.step_plans and prediction["tier"] not in ("node-exact", "node-few", "exact", "few"):
+            plan = run.step_plans[nid]
+            scaled = self.hist.predict_sampler_steps(meta[0], plan["step_sig"], plan["steps"], run.node_cold.get(nid, False), self.device, nid, pressure=getattr(run,"pressure",None))
+            if scaled is not None:
+                prediction = scaled
+        if (nid in run.shape_plans and prediction["tier"] not in
+                ("node-exact","node-few","exact","few","step-scaled")):
+            learned = self.hist.predict_sampler_workload(meta[0], run.shape_plans[nid],
+                run.step_plans[nid]["steps"],run.node_cold.get(nid, False),self.device,nid)
+            if learned is not None:
+                prediction = learned
+            elif run.shape_plans[nid].get("frames_sig"):
+                prediction = {"seconds":None,"low":None,"high":None,"n":0,"tier":"none"}
+                self._log(f"node {nid}: {run.shape_plans[nid]['frames']} generated frames; insufficient matching video-length calibration; ETA is a lower bound")
+        link=(run.graph.get(nid,{}).get("inputs") or {}).get("latent_image")
+        h3=(_workflow_eta_is_link(link) and run.graph.get(str(link[0]),{}).get("class_type")=="MiniMaxH3ReferenceToVideo")
+        if h3 and nid not in run.shape_plans:
+            prediction={"seconds":None,"low":None,"high":None,"n":0,"tier":"none"}
+        if run.shape_plans.get(nid,{}).get("frame_count_estimated"):
+            prediction["approximate"]=True
+        if prediction["tier"] in ("node-exact","exact","node-few","few") and _workflow_eta_uncertain_video_upstream(run,nid):
+            prediction=dict(prediction, tier={"node-exact":"node-few","exact":"few"}.get(prediction["tier"],prediction["tier"]), approximate=True)
+            run.workload_unknown.add(nid)
+        frame_key=self._runtime_video_context(run,nid)
+        shape=run.shape_plans.get(nid,{})
+        steps=run.step_plans.get(nid,{}).get('steps')
+        if frame_key and shape.get('frames') and steps and prediction.get('tier') not in (
+            'node-exact','node-few','exact','few','step-scaled','reference-learned','frames-learned'):
+            projected=self.hist.predict_runtime_video_initial(meta[0],frame_key,shape.get('reference_frames') or shape['frames'],steps,run.node_cold.get(nid, False),self.device,nid)
+            if projected is None:
+                projected=self._project_video_history(run,nid,steps)
+            if projected:prediction=projected
+        # Reuse an initial profile only for fully resolved static workloads.
+        if nid not in run.workload_unknown:
+            profile=self.hist.runtime_profile(meta[0],meta[1],run.node_cold.get(nid, False),self.device,nid)
+            if profile and profile.pop("runtime_recipe",None)==self._runtime_recipe(run,nid):prediction=profile
+        if nid not in run.step_plans:
+            media=self._project_media_history(run,nid)
+            if media and prediction.get('tier') not in ('node-exact','exact','runtime-exact','runtime-profile'):
+                prediction=media
+        return prediction
 
     def _announce(self, run):
         if not getattr(run,"video_announced",False):
@@ -1857,15 +2023,33 @@ class WorkflowETATracker:
         ticks = cur["ticks"]
         if ticks and cur["max"] >= 2 and not cur.get("repeated", False):
             left = max(cur["max"] - ticks[-1][1], 0)
-            rates = _workflow_eta_progress_rates(cur)
-            if len(rates) >= 3:
-                step = statistics.median(rates[-10:])
-            else:
-                step = cur["hist_step"] if cur["hist_step"] is not None else (rates[-1] if rates else None)
+            # tqdm-style smoothing from the first measured interval onwards: the live rate
+            # beats the historical per-step guess and matches the server log's estimate.
+            step = _workflow_eta_ema_rate(cur)
+            if step is None:
+                step = cur["hist_step"]
             if step is not None:
                 return max(left * step - (now - ticks[-1][0]), 0.0)
         if pred and pred["seconds"] is not None:
-            return max(pred["seconds"] - (now - cur["t0"]), 0.0)
+            spent = _workflow_eta_work_seconds(cur, now)
+            if cur["node"] in getattr(run, "host_internals", ()):
+                # The host prediction covers the whole host (expansion + internals + finish),
+                # so subtract everything spent on it so far, not just this segment. The
+                # host's history already includes its internals' model loads.
+                record = next((rec for rec in run.done if rec["node"] == cur["node"]), None)
+                if record:
+                    spent += record["duration"]
+                return max(pred["seconds"] - spent, 0.0)
+            # The observer measures load_models_gpu time per node. A warm prediction was
+            # learned without loads, so any load this node paid is time the prediction
+            # never accounted for; add it back. Cold predictions already include loading.
+            # Only nodes whose graph carries model literals are corrected: a model-free
+            # node that loads on every run has the load inside its recorded history.
+            load_extra = 0.0
+            if (not run.node_cold.get(cur["node"], False)
+                    and getattr(run, "model_map", {}).get(cur["node"])):
+                load_extra = getattr(run, "model_management", {}).get(cur["node"], 0.0)
+            return max(pred["seconds"] + load_extra - spent, 0.0)
         return None
 
     def _workflow_eta(self, run, now):
@@ -1877,7 +2061,7 @@ class WorkflowETATracker:
         unresolved_workload = False
         tiers = {}
         for nid in run.todo:
-            if nid in done_ids and (cur is None or nid != cur["node"]):
+            if nid in done_ids and (cur is None or (nid != cur["node"] and nid != cur.get("host"))):
                 continue
             pred = run.preds.get(nid)
             if cur is not None and nid == cur["node"]:
@@ -1889,7 +2073,7 @@ class WorkflowETATracker:
                 rates=_workflow_eta_progress_rates(cur)
                 live = len(rates) >= 3 and cur["max"] >= 2 and not cur.get("repeated", False)
                 if live:
-                    center=statistics.median(rates[-10:])
+                    center=_workflow_eta_ema_rate(cur) or statistics.median(rates[-10:])
                     spread=max(.1,(max(rates[-10:])-min(rates[-10:]))/center) if center>0 else .5
                     low+=max(0.,rem*(1-spread));high+=rem*(1+spread)+center
                 elif pred and pred.get('low') is not None and pred.get('high') is not None:
@@ -1901,6 +2085,41 @@ class WorkflowETATracker:
                 tiers[tier] = tiers.get(tier, 0) + 1
                 if not live and (not pred or tier in _WEAK_TIERS or nid in run.workload_unknown or pred["seconds"] is None):
                     weak += rem
+                continue
+            if cur is not None and nid == cur.get("host") and nid != cur["node"]:
+                # Host node whose subgraph internals are running right now. With a
+                # whole-host prediction: remaining = prediction minus what the host has
+                # spent (finished segments + the open internal segment). Without one,
+                # fall back to the internal node's own live estimate; the rest of the
+                # host's work stays unpriced, so this remains a lower bound.
+                if pred and pred["seconds"] is not None:
+                    spent = _workflow_eta_work_seconds(cur, now)
+                    record = next((rec for rec in run.done if rec["node"] == nid), None)
+                    if record:
+                        spent += record["duration"]
+                    rem = max(0.0, pred["seconds"] - spent)
+                    remaining += rem
+                    if pred.get("low") is not None and pred.get("high") is not None:
+                        low += max(0.0, pred["low"] - spent)
+                        high += max(rem, pred["high"] - spent)
+                    else:
+                        low += rem
+                        high += rem
+                    unresolved_workload |= nid in run.workload_unknown
+                    tiers[pred["tier"]] = tiers.get(pred["tier"], 0) + 1
+                    if pred["tier"] in _WEAK_TIERS or nid in run.workload_unknown:
+                        weak += rem
+                    continue
+                rem = self._current_remaining(run, cur, None, now)
+                unknown += 1
+                if rem is None:
+                    continue
+                remaining += rem
+                low += rem
+                high += rem
+                tiers["none"] = tiers.get("none", 0) + 1
+                unresolved_workload = True
+                weak += rem
                 continue
             if not pred or pred["seconds"] is None:
                 unknown += 1
@@ -1916,17 +2135,19 @@ class WorkflowETATracker:
         graph_pred = getattr(run, "graph_pred", None)
         lower_bound = bool(unknown or run.approximate)
         if (graph_pred and graph_pred.get("seconds") is not None and not run.done
-                and not run.approximate):
+                and not run.approximate and not run.cached):
             # Whole-run prior while nothing has finished yet, but only as a floor:
             # never lower the estimate below live/per-node data (e.g. a slow sampler
-            # whose actual remaining exceeds the historical run total).
+            # whose actual remaining exceeds the historical run total). Cached nodes
+            # invalidate the prior: it was computed before cache pruning removed them.
+            # Raising the total never clears lower_bound: unpriced nodes keep the
+            # estimate partial even when the prior covers their usual work.
             gp_rem = max(0.0, graph_pred["seconds"] - elapsed)
             if gp_rem > remaining:
                 remaining = gp_rem
                 low = max(low, max(0.0, (graph_pred.get("low") or graph_pred["seconds"]) - elapsed))
                 high = max(high, max(0.0, (graph_pred.get("high") or graph_pred["seconds"]) - elapsed))
                 tiers[graph_pred.get("tier", "run-exact")] = 1
-                lower_bound = False
         if lower_bound:
             confidence = "lower-bound"
         elif unresolved_workload or (remaining > 0 and weak / remaining > 0.2):
@@ -1959,8 +2180,21 @@ class WorkflowETATracker:
             else:
                 timing="Waiting for first step; no matching history"
         for nid in run.todo:
-            if nid in done and (not cur or nid!=cur["node"]):continue
+            if nid in done and (not cur or (nid!=cur["node"] and nid!=cur.get("host"))):continue
             pred=run.preds.get(nid) or {}
+            if cur and nid==cur.get("host") and nid!=cur["node"]:
+                # Host with live internals: whole-host prediction minus spent, else unpriced.
+                value=None
+                if pred.get("seconds") is not None:
+                    spent=_workflow_eta_work_seconds(cur,now)
+                    record=next((rec for rec in run.done if rec["node"]==nid),None)
+                    if record:spent+=record["duration"]
+                    value=max(0.,pred["seconds"]-spent)
+                if value is not None:
+                    subtotal+=value;provisional+=value
+                else:
+                    missing.append({"node":nid,"class":run.graph.get(nid,{}).get("class_type","Unknown")})
+                continue
             value=self._current_remaining(run,cur,pred,now) if cur and nid==cur["node"] else pred.get("seconds")
             if value is not None:
                 if pred.get('tier')=='machine-unmatched':
@@ -1977,7 +2211,8 @@ class WorkflowETATracker:
             guess=None
             if (cur and nid==cur["node"] and not cur.get("repeated") and cur.get("ticks")
                     and cur.get("max",0)>=2 and cur.get("first_tick") is not None and cur.get("first_value",0)):
-                guess=max(0.,(cur["first_tick"]-cur["t0"])/cur["first_value"] *
+                t_first=max(0.,cur["first_tick"]-cur["t0"]-cur.get("pending_before_first",0.))
+                guess=max(0.,t_first/cur["first_value"] *
                     max(0,cur["max"]-cur["ticks"][-1][1])-(now-cur["ticks"][-1][0]))
                 guesses.append("First-step guess includes startup; may be high")
             else:
@@ -1986,7 +2221,7 @@ class WorkflowETATracker:
                     fallback=self.hist.predict_node(meta[0],meta[1],run.node_cold.get(nid,False),self.device,node_id=nid)
                     guess=fallback.get("seconds")
                     if guess is not None:
-                        if cur and nid==cur["node"]:guess=max(0.,guess-(now-cur["t0"]))
+                        if cur and nid==cur["node"]:guess=max(0.,guess-_workflow_eta_work_seconds(cur,now))
                         guesses.append("Fallback guess uses a different workload")
             if guess is None:
                 missing.append({"node":nid,"class":run.graph.get(nid,{}).get("class_type","Unknown")})
@@ -1999,7 +2234,7 @@ class WorkflowETATracker:
             reason='Includes provisional video workload scaling'
         if run.approximate:reason="Graph incomplete; extra work may be missing"
         graph_pred=getattr(run,"graph_pred",None)
-        if graph_pred and graph_pred.get("seconds") is not None and not run.done and not run.approximate:
+        if graph_pred and graph_pred.get("seconds") is not None and not run.done and not run.approximate and not run.cached:
             gp_rem=max(0.,graph_pred["seconds"]-(now-run.t0))
             if gp_rem>provisional:provisional=gp_rem
         return {"timing_message":timing,"coverage_message":reason,"known_remaining":round(subtotal,2),
@@ -2013,16 +2248,24 @@ class WorkflowETATracker:
         if cur is None:
             return
         run.cur = None
-        meta = run.meta.get(cur["node"])
-        duration = now - cur["t0"]
+        host = cur.get("host")
+        if host is not None:
+            run.host_internals.add(host)
+        nid = host or cur["node"]  # subgraph-internal work is attributed to its host node
+        meta = run.meta.get(nid)
+        duration = _workflow_eta_work_seconds(cur, now)
         sampler = None
         ticks = cur["ticks"]
         rates = _workflow_eta_progress_rates(cur)
-        if (meta and meta[0] in _SAMPLER_CLASSES and cur["max"] >= 2 and rates and not cur.get("repeated", False)
+        if (host is None and meta and meta[0] in _SAMPLER_CLASSES and cur["max"] >= 2 and rates and not cur.get("repeated", False)
                 and cur.get("first_tick") is not None):
+            # Recorded step stays a robust median: history trains future predictions,
+            # while live displays use the tqdm-style EMA to match the server log.
             step = statistics.median(rates[-10:])
-            sampler = (cur["max"], cur["first_tick"] - cur["t0"], step)
-        existing = next((rec for rec in run.done if rec["node"] == cur["node"]), None)
+            sampler = (cur["max"],
+                       max(0.0, cur["first_tick"] - cur["t0"] - cur.get("pending_before_first", 0.0)),
+                       step)
+        existing = next((rec for rec in run.done if rec["node"] == nid), None)
         if existing is not None:
             existing["duration"] += duration
             existing["sampler"] = None  # resumed/expanded node is not a single sampling pass
@@ -2031,22 +2274,22 @@ class WorkflowETATracker:
             existing["runtime"] = None
             existing["model_management_seconds"] = None
         else:
-            plan = run.step_plans.get(cur["node"])
+            plan = run.step_plans.get(nid)
             step_sig = None
             if (sampler and plan and cur["max"] == plan["steps"] and cur.get("first_value") == 1
                     and ticks and ticks[-1][1] == cur["max"]):
                 step_sig = plan["step_sig"]
             tail = max(0., now - ticks[-1][0]) if step_sig else 0.
-            run.done.append({"node": cur["node"], "duration": duration, "meta": meta, "sampler": sampler,
+            run.done.append({"node": nid, "duration": duration, "meta": meta, "sampler": sampler,
                              "step_sig": step_sig, "tail": tail,
-                             "shape_plan": run.shape_plans.get(cur["node"]) if step_sig else None,
-                             "runtime":getattr(run,"runtime",{}).get(cur["node"]),
+                             "shape_plan": run.shape_plans.get(nid) if step_sig else None,
+                             "runtime":getattr(run,"runtime",{}).get(nid),
                              "runtime_tail":max(0.,now-ticks[-1][0]) if ticks else 0.,
                              "model_management_seconds":getattr(run,"model_management_first",{}).get(cur["node"]),
                              "machine":getattr(run,"runtime_machine",{}).get(cur["node"]),
                              "runtime_progress_valid":bool(sampler and cur.get('first_value')==1 and ticks and ticks[-1][1]==cur['max'])})
         pred = run.preds.get(cur["node"])
-        self._diagnostic("node_end",{"node":cur["node"],"meta":meta,"duration":duration,
+        self._diagnostic("node_end",{"node":cur["node"],"host":host,"attributed_to":nid,"meta":meta,"duration":duration,
             "prediction":pred,"sampler":sampler,"first_progress":cur.get("first_value"),
             "progress_max":cur.get("max"),"repeated":cur.get("repeated",False),
             "recent_progress":[(timestamp-run.t0,value) for timestamp,value in ticks],"shape_plan":run.shape_plans.get(cur["node"]),
@@ -2054,9 +2297,65 @@ class WorkflowETATracker:
         if meta:
             ptxt = f"predicted {pred['seconds']:.2f}s, {pred['tier']}" if pred and pred["seconds"] is not None else "no prediction"
             extra = f", t_first {sampler[1]:.2f}s, {sampler[2] * 1000:.0f}ms/step" if sampler else ""
-            self._log(f"node {cur['node']} {meta[0]}: {duration:.2f}s ({ptxt}{extra})")
+            self._log(f"node {cur['node']}" + (f" (subgraph of {host})" if host else "") +
+                      f" {meta[0]}: {duration:.2f}s ({ptxt}{extra})")
+        self._refresh_pending_cold(run)
+
+    def _refresh_pending_cold(self, run):
+        """Re-check pending nodes' cold classification at a node boundary.
+
+        A mid-graph load can displace models a pending node still needs. The
+        runtime exposes residency as (class, size), not the graph's model
+        literals, so eviction cannot be attributed per model; the observer is
+        the ground truth for what this run loaded (run.resident_now):
+
+        - a pending node whose models were loaded this run is warm, even when
+          the run started with an empty residency (its loader ran first);
+        - a pending node whose models were never loaded this run, while
+          offloaded bytes grew since run start, may have been displaced ->
+          reclassify cold and re-predict from cold history.
+
+        The second rule is a heuristic: offload growth does not prove which
+        model left, and a model loaded early then evicted later stays warm
+        here. Any reload a node actually pays is still corrected live by the
+        load-time correction in _current_remaining. RAM swapping is not
+        inferred: it slows runs without changing what is resident, and
+        history learns it.
+        """
+        if not run.todo:
+            return
+        done = {rec["node"] for rec in run.done}
+        cur_node = run.cur["node"] if run.cur else None
+        off_now = _workflow_eta_offloaded_bytes(getattr(run, "machine_last", None))
+        off_start = _workflow_eta_offloaded_bytes(getattr(run, "machine_start", None))
+        displaced = off_now is not None and off_start is not None and off_now > off_start
+        changed = set()
+        for nid in run.todo:
+            if nid in done or nid == cur_node:
+                continue
+            models = set(run.model_map.get(nid, ()))
+            if not models:
+                continue
+            if models <= run.resident_now:
+                if run.node_cold.get(nid, False):
+                    run.node_cold[nid] = False
+                    changed.add(nid)
+            elif displaced and models.isdisjoint(run.resident_now) and not run.node_cold.get(nid, False):
+                run.node_cold[nid] = True
+                changed.add(nid)
+        if not changed:
+            return
+        for nid in changed:
+            prediction = self._workflow_eta_node_prediction(run, nid)
+            if prediction is not None:
+                run.preds[nid] = prediction
+        run.cold_pred = any(run.node_cold.get(nid, False) for nid in run.todo)
+        run.graph_pred = self.hist.predict_run(getattr(run, "graph_sig", None), run.cold_pred, self.device)
+        self._log("residency re-check: " + ", ".join(
+            "node " + nid + (" now cold" if run.node_cold.get(nid) else " now warm") for nid in sorted(changed)))
 
     def _flush(self, run, total):
+        self._queue_cache = None  # recorded history may change queued-prompt predictions
         cold = any(run.node_cold.get(rec["node"], False) for rec in run.done)
         records = [dict(rec, cold=run.node_cold.get(rec["node"], False))
                    for rec in run.done if rec["meta"]]
@@ -2132,8 +2431,63 @@ class WorkflowETATracker:
         run.watch_sent = {"key": key, "data": full, "full_at": now if send_full else sent["full_at"]}
         return delta, full
 
+    def _queue_info(self):
+        """Queue-depth projection: {pending, projected, unpriced} for the prompts waiting
+        behind the running one, or None when the queue is empty or unknowable.
+
+        Each pending prompt is priced with the same whole-graph signature + runs history
+        the run-level prior uses, so a queued re-run of a learned workflow projects
+        exactly. Cached by the pending prompt-id set: the signature work (which can be
+        costly on large graphs) happens once per queue change, not per push."""
+        queue = getattr(self.server, "prompt_queue", None)
+        get = getattr(queue, "get_current_queue_volatile", None)
+        if get is None:
+            return None
+        try:
+            _, pending = get()
+        except Exception:
+            return None
+        pending = [item for item in (pending or []) if len(item) > 1]
+        key = tuple(str(item[1]) for item in pending)
+        cache = self._queue_cache
+        if cache is not None and cache.get("key") == key:
+            return cache.get("info")
+        info = None
+        if pending:
+            nothing_resident = not self.resident_fn()
+            total = 0.0
+            unpriced = 0
+            for item in pending[:_QUEUE_PREDICTION_CAP]:
+                try:
+                    prompt = item[2] if len(item) > 2 else None
+                    prediction = None
+                    if prompt:
+                        workloads = _workflow_eta_workload_lineage(prompt)
+                        model_map = _workflow_eta_model_map(prompt)
+                        signature = make_workflow_eta_graph_signature(
+                            prompt, model_map, workloads)
+                        # Mirror the recording side (_flush): a run is recorded cold only
+                        # when its nodes actually load models, so a model-free graph is
+                        # always queried warm instead of never matching its own history.
+                        cold = nothing_resident and any(model_map.values())
+                        prediction = self.hist.predict_run(signature, cold, self.device)
+                except Exception:
+                    prediction = None
+                if prediction and prediction.get("seconds") is not None:
+                    total += prediction["seconds"]
+                else:
+                    unpriced += 1
+            unpriced += max(0, len(pending) - _QUEUE_PREDICTION_CAP)
+            info = {"pending": len(pending),
+                    "projected": total if not unpriced else None,
+                    "unpriced": unpriced}
+        self._queue_cache = {"key": key, "info": info}
+        return info
+
     # ----------------------------------------------------------------- push
     def _push(self, run, force=False, state="running"):
+        if run is not self.run:
+            return  # single-payload display: backgrounded runs stay silent until promoted
         now = self.clock()
         if not force and now - self._last_push < 0.2:
             return
@@ -2161,6 +2515,28 @@ class WorkflowETATracker:
             try:self._diagnostic('machine_sample',{'node':cur['node'] if cur else None,'phase':'periodic','machine':self.machine_fn()})
             except Exception:pass
         detail = self._eta_explanation(run,now) if state=="running" else None
+        queue_info = self._queue_info() if state == "running" else None
+        if queue_info and queue_info.get("projected") is not None:
+            # "All done" from now: the running prompt's remaining plus the queued work.
+            queue_info = dict(queue_info, projected=queue_info["projected"] + eta["remaining"])
+        # Sampler-level live estimate for the node executing right now, next to the workflow
+        # total: the same data the server log's progress bar estimates from, so the two can
+        # be compared directly instead of diverging silently.
+        node_eta = None
+        if state == "running" and cur is not None:
+            rates = _workflow_eta_progress_rates(cur)
+            step = _workflow_eta_ema_rate(cur)
+            live = bool(rates) and cur.get("max", 0) >= 2 and not cur.get("repeated", False)
+            node_remaining = None
+            if live and step is not None:
+                left = max(cur["max"] - cur["ticks"][-1][1], 0)
+                node_remaining = max(left * step - (now - cur["ticks"][-1][0]), 0.0)
+            node_eta = {"node": cur["node"], "host": cur.get("host"),
+                        "class": (run.meta.get(cur["node"]) or (None,))[0],
+                        "value": cur["ticks"][-1][1] if cur["ticks"] else None,
+                        "max": cur["max"] or None, "step": step, "remaining": node_remaining,
+                        "pending": round(max(0.0, now - cur["pending_since"]), 2)
+                                   if cur.get("pending_since") else None}
         if detail:
             message=(detail["timing_message"],detail["coverage_message"],tuple(detail["provisional_notes"]))
             if getattr(run,"eta_message",None)!=message:
@@ -2196,6 +2572,8 @@ class WorkflowETATracker:
             "approximate": run.approximate,
             "watched": watched_delta,
             "eta_detail": detail,
+            "current_node_eta": node_eta,
+            "queue": queue_info,
         }
         if state=="running":
             self._diagnostic("eta_sample",{k:v for k,v in payload.items() if k not in ("watched","logs")})
@@ -2249,6 +2627,7 @@ WORKFLOW_ETA_PANEL_HTML = """<!doctype html>
 <main>
  <div class="card"><div class="muted" id="label">Estimated remaining time</div><div class="big" id="main">—</div></div>
  <div class="card row"><span>Finish <b id="finish">—</b></span><span>Elapsed <b id="elapsed">—</b></span></div>
+ <div class="card" id="nodeetacard" style="display:none"><span id="nodeeta" class="muted"></span></div>
  <div class="card row"><span id="nodes">No connections required</span><span id="cold"></span></div>
  <div class="card"><div class="row"><span id="conf" class="muted">—</span><span id="msg" class="muted"></span></div>
  <div class="bar" style="margin-top:8px"><div id="fill"></div></div></div>
@@ -2276,11 +2655,22 @@ function paint(p){
  el("main").textContent=main;
  el("finish").textContent=running&&Number.isFinite(p.finish_ts)?new Date(p.finish_ts*1000).toLocaleTimeString():"—";
  el("elapsed").textContent=fmt(p.elapsed);
- el("nodes").textContent=(running||done)?((p.nodes_done||0)+" / "+(p.nodes_total||0)+" nodes · "+(p.nodes_cached||0)+" cached"):"No connections required";
+ const q=p.queue;let qText="";
+ if(running&&q&&q.pending){qText=" · "+q.pending+" queued";
+  if(Number.isFinite(q.projected))qText+=" · all ≈ "+fmt(q.projected);
+  else if(q.unpriced)qText+=" · "+q.unpriced+" unpriced";}
+ el("nodes").textContent=(running||done)?((p.nodes_done||0)+" / "+(p.nodes_total||0)+" nodes · "+(p.nodes_cached||0)+" cached"+qText):"No connections required";
  el("cold").textContent=running?(p.cold?"Cold start":"Warm start"):"";
  const c=confLevel(p);el("conf").textContent=st==="idle"?"":["Partial estimate · incomplete history","Estimated · provisional","Estimated","Learned · some weak tiers","Learned from history"][c];
  const palette=theme==="paper"?CONF_LIGHT:CONF;el("conf").style.color=palette[c];
  el("msg").textContent=(p.eta_detail&&p.eta_detail.timing_message)||"";
+ const ne=p.current_node_eta;let neText="";
+ if(running&&ne){const name=ne.class||(ne.host?"subgraph #"+ne.host:null);
+  if(name){neText="Current: "+name+" (#"+ne.node+")";
+   if(ne.max&&Number.isFinite(ne.value))neText+=" · "+ne.value+"/"+ne.max;
+   if(Number.isFinite(ne.remaining))neText+=" · ≈ "+fmt(ne.remaining);
+   if(Number.isFinite(ne.pending)&&ne.pending>0)neText+=" · waiting "+fmt(ne.pending);}}
+ el("nodeeta").textContent=neText;el("nodeetacard").style.display=neText?"":"none";
  el("fill").style.width=Math.round(100*Math.max(0,Math.min(1,p.fraction||0)))+"%";
  el("fill").style.background=palette[c];}
 async function boot(){try{render(await (await fetch("/workflow/eta/status?compact=1")).json());}catch(e){}

@@ -15,6 +15,22 @@ class ModelTests(unittest.TestCase):
         self.assertEqual(p.view(99)['value'],'2m 30s');self.assertEqual(p.view(99)['elapsed'],'2m 30s')
         p.accept({'state':'running','prompt_id':'new','elapsed':0,'eta_detail':{'provisional_remaining':None,'unpriced_nodes':[{}]}},100)
         self.assertEqual(p.view(100)['value'],'—')
+    def test_node_eta_and_queue_lines(self):
+        p=Snapshot();p.accept({'state':'running','elapsed':100,'remaining':60,
+            'current_node_eta':{'node':'6','class':'KSampler','value':12,'max':20,'remaining':4,'pending':3},
+            'queue':{'pending':2,'projected':120,'unpriced':0}},100)
+        v=p.view(100)
+        self.assertIn('KSampler · #6',v['node']);self.assertIn('12/20',v['node'])
+        self.assertIn('≈ 4s',v['node']);self.assertIn('waiting 3s',v['node'])
+        self.assertIn('2 queued',v['counts']);self.assertIn('all ≈ 2m 00s',v['counts'])
+        p.accept({'state':'running','elapsed':100,'remaining':60,
+            'current_node_eta':{'node':'9','host':'2'},'queue':{'pending':1,'projected':None,'unpriced':1}},101)
+        v=p.view(101)
+        self.assertIn('subgraph #2 · #9',v['node'])
+        self.assertIn('1 queued',v['counts']);self.assertIn('1 unpriced',v['counts'])
+        p.accept({'state':'running','elapsed':100,'remaining':60},102)
+        v=p.view(102)
+        self.assertNotIn('queued',v['counts']);self.assertIn('Waiting for node',v['node'])
     def test_stale_not_long_step(self):
         p=Snapshot();p.accept({'state':'running','elapsed':100,'remaining':600,'prompt_id':'a'},0)
         self.assertTrue(p.view(12)['stale']);self.assertEqual(p.view(12)['value'],'—')
