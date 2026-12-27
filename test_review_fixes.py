@@ -25,7 +25,20 @@ assert graph_sig(g(title="a")) == graph_sig(g(title="b"))
 h = WorkflowETAHistory(os.path.join(tempfile.mkdtemp(), "h.db"))
 for i, (duration, cached) in enumerate([(100, 0), (100, 0), (5, 9), (5, 9), (5, 9)]):
     h.record_run(str(i), duration, 10, cached, False, graph_sig="g")
-assert h.predict_run("g", False)["seconds"] == 100
+assert h.predict_run("g", False, full_only=True)["seconds"] == 100
+assert h.predict_run("g", False)["seconds"] == 5  # queue pricing keeps cached re-runs
+h.close()
+
+# a queued re-run is still priced when the only comparable history is partly cached
+h = WorkflowETAHistory(os.path.join(tempfile.mkdtemp(), "h.db"))
+queued = [1, "q", g(steps=20)]
+server = SimpleNamespace(prompt_queue=SimpleNamespace(get_current_queue_volatile=lambda: ([], [queued])), send_sync=lambda *a: None)
+tracker = t.WorkflowETATracker(server, h, start_thread=False, verbose=False)
+tracker.resident_fn = lambda: True
+sig = graph_sig(queued[2], t._workflow_eta_model_map(queued[2]), t._workflow_eta_workload_lineage(queued[2]))
+h.record_run("warm", 20, 2, 1, False, device=tracker.device, graph_sig=sig)
+assert tracker._queue_info()["projected"] == 20
+assert h.predict_run(sig, False, tracker.device, full_only=True) is None
 h.close()
 
 # local request detection

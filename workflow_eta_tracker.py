@@ -1933,7 +1933,7 @@ class WorkflowETATracker:
                 self._log(f"node {nid}: frame count estimated from duration/FPS; approximate calibration kept separate from exact frame counts")
         run.cold_pred = any(run.node_cold.get(nid, False) for nid in run.todo)
         run.graph_sig = make_workflow_eta_graph_signature(run.graph, run.model_map, workloads)
-        run.graph_pred = self.hist.predict_run(run.graph_sig, run.cold_pred, self.device)
+        run.graph_pred = self.hist.predict_run(run.graph_sig, run.cold_pred, self.device, full_only=True)
         run.watch_rows = _workflow_eta_watch_rows(run,workloads,self.device)
         run.watch_baseline = self.watch_baseline
 
@@ -2352,7 +2352,7 @@ class WorkflowETATracker:
             if prediction is not None:
                 run.preds[nid] = prediction
         run.cold_pred = any(run.node_cold.get(nid, False) for nid in run.todo)
-        run.graph_pred = self.hist.predict_run(getattr(run, "graph_sig", None), run.cold_pred, self.device)
+        run.graph_pred = self.hist.predict_run(getattr(run, "graph_sig", None), run.cold_pred, self.device, full_only=True)
         self._log("residency re-check: " + ", ".join(
             "node " + nid + (" now cold" if run.node_cold.get(nid) else " now warm") for nid in sorted(changed)))
 

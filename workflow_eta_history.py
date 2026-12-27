@@ -258,14 +258,14 @@ class WorkflowETAHistory:
             (time.time(), prompt_id, float(duration), int(n_nodes), int(n_cached), int(bool(cold)), graph_sig, device),
         )
 
-    def predict_run(self, graph_sig, cold, device=""):
+    def predict_run(self, graph_sig, cold, device="", full_only=False):
         """Whole-run prior from previous runs of the same graph signature."""
         if not graph_sig:
             return None
         with self._lock:
             rows = self._db.execute(
-                "SELECT duration FROM runs WHERE graph_sig=? AND cold=? AND device=? AND n_cached=0 ORDER BY id DESC LIMIT 30",
-                (graph_sig, int(bool(cold)), device)).fetchall()
+                "SELECT duration FROM runs WHERE graph_sig=? AND cold=? AND device=? AND (n_cached=0 OR ?=0) ORDER BY id DESC LIMIT 30",
+                (graph_sig, int(bool(cold)), device, int(full_only))).fetchall()
         values = [r[0] for r in rows if _workflow_eta_valid(r[0])]
         if not values:
             return None

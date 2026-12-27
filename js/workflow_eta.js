@@ -538,7 +538,7 @@ function updateWorkflowETA(payload) {
     if (typeof payload.copy_to_log === "boolean") applyWorkflowCopyToLog(payload.copy_to_log);
     if (workflowWatchDialog) {
         // Rebuilding the table drops tooltips and text selection, so only do it when its data changed.
-        const signature = JSON.stringify(latest.watched ?? null);
+        const signature = JSON.stringify(latest.watched ? { ...latest.watched, full: undefined } : null);
         if (signature !== workflowWatchDialog._workflowSignature) {
             workflowWatchDialog._workflowSignature = signature;
             workflowWatchDialog._workflowRender?.();
