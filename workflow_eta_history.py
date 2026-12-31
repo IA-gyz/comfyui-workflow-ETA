@@ -167,11 +167,20 @@ class WorkflowETAHistory:
                   f"moved to {aside} and started a new one")
             self._open(path)
 
+    def _journal(self):
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA synchronous=NORMAL")
+
     def _open(self, path):
         self._db = sqlite3.connect(path, check_same_thread=False)
         try:
-            self._db.execute("PRAGMA journal_mode=WAL")
-            self._db.execute("PRAGMA synchronous=NORMAL")
+            try:
+                self._journal()
+            except sqlite3.OperationalError as error:
+                # WAL needs shared memory, which network filesystems (SMB/NFS) can lack;
+                # SQLite's own rollback journal still works there.
+                print(f"[workflow-eta] WAL unavailable at this location ({error}); "
+                      "keeping SQLite's default journal mode")
             self._init_schema()
         except sqlite3.DatabaseError:
             self._db.close()

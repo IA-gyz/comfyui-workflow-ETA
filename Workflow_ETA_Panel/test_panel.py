@@ -72,8 +72,11 @@ class ModelTests(unittest.TestCase):
             desktop=install(tmp);text=desktop.read_text();self.assertIn('StartupWMClass=workflow-eta-panel',text)
             self.assertIn(str(Path(__file__).resolve().parent/'workflow_eta_panel.py'),text);self.assertIn('Icon=workflow-eta-panel',text)
             self.assertFalse((Path(tmp)/'workflow-eta-panel'/'workflow_eta_panel.py').exists())  # runs in place, no stale copy
-            venv=Path(tmp)/'venv/bin';venv.mkdir(parents=True);(venv/'python').symlink_to(sys.executable)
-            desktop=install(tmp,str(venv/'python'));self.assertIn(str(venv/'python'),desktop.read_text())
+            venv=Path(tmp)/'venv/bin';venv.mkdir(parents=True)
+            try:  # symlinks need developer mode on Windows
+                (venv/'python').symlink_to(sys.executable)
+                desktop=install(tmp,str(venv/'python'));self.assertIn(str(venv/'python'),desktop.read_text())
+            except OSError:pass
             legacy=Path(tmp)/'workflow-eta-panel';legacy.mkdir(exist_ok=True);(legacy/'panel_model.py').write_text('old copy');keep=legacy/'user-note.txt';keep.write_text('keep')
             install(tmp);self.assertFalse((legacy/'panel_model.py').exists())  # a legacy copied file is cleaned up
             uninstall(tmp);self.assertFalse(desktop.exists());self.assertTrue(keep.exists())

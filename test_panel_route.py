@@ -16,6 +16,10 @@ import workflow_eta_tracker as t
 
 
 def fake_python(folder, name, code):
+    if os.name == "nt":  # .bat is the script an interpreter-probe can actually launch
+        path = Path(folder) / (name + ".bat")
+        path.write_text("@echo off\r\nexit /b " + str(code) + "\r\n")
+        return str(path)
     path = Path(folder) / name
     path.write_text("#!/bin/sh\nexit " + str(code) + "\n")
     path.chmod(path.stat().st_mode | stat.S_IXUSR)
@@ -31,6 +35,20 @@ with tempfile.TemporaryDirectory() as root:
     assert t._workflow_eta_panel_python([broken]) is None
     assert t._workflow_eta_panel_python([broken, None, working, broken]) == working, "falls through to the next interpreter"
     assert t._workflow_eta_panel_python([os.path.join(root, "missing"), working]) == working
+
+    saved_env = os.environ.get("WORKFLOW_ETA_PANEL_PYTHON")
+    os.environ["WORKFLOW_ETA_PANEL_PYTHON"] = working
+    try:
+        assert t._workflow_eta_panel_python() == working, "the override wins without probing"
+        os.environ["WORKFLOW_ETA_PANEL_PYTHON"] = broken
+        assert t._workflow_eta_panel_python() == broken, "a broken override is still what was asked for"
+    finally:
+        if saved_env is None:
+            del os.environ["WORKFLOW_ETA_PANEL_PYTHON"]
+        else:
+            os.environ["WORKFLOW_ETA_PANEL_PYTHON"] = saved_env
+    source = Path(__file__).with_name("workflow_eta_tracker.py").read_text()
+    assert 'shutil.which("python3"), shutil.which("python")' in source, "python (Windows) joins the probe"
 
     command, error = t._workflow_eta_panel_command("http://127.0.0.1:8288", [working])
     assert command == [working, str(script), "--url", "http://127.0.0.1:8288"] and error is None, (command, error)

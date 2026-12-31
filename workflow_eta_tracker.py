@@ -2919,7 +2919,8 @@ def _workflow_eta_panel_python(candidates=None):
 
     ComfyUI's venv usually lacks PySide6 (it is a system package on Arch/CachyOS), so the system
     interpreter is tried as well. PATH may resolve python3 to the venv, hence the explicit /usr/bin/python3.
-    An explicit candidates list (tests) bypasses the cache.
+    On Windows the convention is "python", so it is tried too. WORKFLOW_ETA_PANEL_PYTHON names an
+    interpreter explicitly and wins without probing. An explicit candidates list (tests) bypasses the cache.
     """
     global _WORKFLOW_ETA_PANEL_PYTHON
     import os
@@ -2927,9 +2928,12 @@ def _workflow_eta_panel_python(candidates=None):
     import subprocess
     import sys
     if candidates is None:
+        override = os.environ.get("WORKFLOW_ETA_PANEL_PYTHON")
+        if override:
+            return override
         if _WORKFLOW_ETA_PANEL_PYTHON and os.path.isfile(_WORKFLOW_ETA_PANEL_PYTHON):
             return _WORKFLOW_ETA_PANEL_PYTHON
-        candidates = [sys.executable, shutil.which("python3"), "/usr/bin/python3"]
+        candidates = [sys.executable, shutil.which("python3"), shutil.which("python"), "/usr/bin/python3"]
         cache = True
     else:
         cache = False

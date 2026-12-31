@@ -197,7 +197,14 @@ so it is excluded from backend execution. Its Python fallback is a harmless
 empty-output function if the frontend extension is unavailable.
 
 History is stored separately in user/workflow_eta/history.sqlite and survives
-restarts. Schema migration is automatic.
+restarts. Schema migration is automatic. On network shares where SQLite cannot
+use WAL, the history falls back to SQLite's default journal and says so in the log.
+
+The extension itself is OS-independent (any OS ComfyUI runs on; the companion
+panel needs PySide6 from your platform's Qt package or `pip install PySide6`,
+and `WORKFLOW_ETA_PANEL_PYTHON` can point the clock button at a specific
+interpreter). Everything here is validated on Linux/KDE; other operating
+systems are untested.
 
 ## Display
 

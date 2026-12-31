@@ -82,9 +82,13 @@ with with_env(), tempfile.TemporaryDirectory() as folder:
     (Path(folder) / "run_dir.jsonl").mkdir()
     outside = Path(tempfile.mkdtemp()) / "target.jsonl"
     outside.write_text("keep")
-    (Path(folder) / "run_link.jsonl").symlink_to(outside)
+    try:  # symlinks need developer mode on Windows
+        (Path(folder) / "run_link.jsonl").symlink_to(outside)
+        after = 3  # newest regular file + the directory + the symlink (both skipped)
+    except OSError:
+        after = 2
     d.WorkflowETADiagnostics(folder, keep_runs=1, max_total_bytes=0).prune()
-    assert len(names(folder)) == 3 and (Path(folder) / "run_004.jsonl").exists()  # newest regular file + the directory + the symlink (both skipped)
+    assert len(names(folder)) == after and (Path(folder) / "run_004.jsonl").exists()
     assert (Path(folder) / "notes.txt").exists() and (Path(folder) / "run_other.txt").exists() and outside.read_text() == "keep"
 
 with with_env(), tempfile.TemporaryDirectory() as folder:

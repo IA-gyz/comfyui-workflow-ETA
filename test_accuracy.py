@@ -66,6 +66,19 @@ with tempfile.TemporaryDirectory() as root:
     assert history.step_profiles("K", "s", "other", 6, False, "", "1") == []
     assert history.recent_run_nodes("g") == [{"1"}]
     history.close()
+# WAL impossible (network share) -> the default journal still serves the pack.
+import unittest.mock
+with tempfile.TemporaryDirectory() as root:
+    path = os.path.join(root, "h.sqlite")
+    with unittest.mock.patch.object(H.WorkflowETAHistory, "_journal",
+                                    side_effect=sqlite3.OperationalError("disk I/O error")):
+        history = H.WorkflowETAHistory(path)
+    assert history._db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    history.record_completed_run([{"meta": ("K", "s", ""), "node": "1", "duration": 5.0, "cold": False,
+                                   "sampler": None, "step_sig": None}], "p", 5.0, 1, 0, False)
+    assert history.predict_node("K", "s", False, node_id="1")["seconds"] == 5.0
+    history.close()
+
 # A corrupt database is set aside and replaced.
 with tempfile.TemporaryDirectory() as root:
     path = os.path.join(root, "h.sqlite")
