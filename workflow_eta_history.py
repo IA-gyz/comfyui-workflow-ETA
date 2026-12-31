@@ -15,7 +15,7 @@ import sqlite3
 import threading
 import time
 
-SCHEMA_VERSION = 11
+SCHEMA_VERSION = 12
 
 # Inputs that never affect timing, or that change every run.
 _IGNORED_KEYS = {"seed", "noise_seed", "control_after_generate", "control_before_generate"}
@@ -150,14 +150,32 @@ class WorkflowETAHistory:
     def __init__(self, path, per_sig_cap=100, total_cap=50000, runs_cap=5000):
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._lock = threading.Lock()
-        self._db = sqlite3.connect(path, check_same_thread=False)
-        self._db.execute("PRAGMA journal_mode=WAL")
-        self._db.execute("PRAGMA synchronous=NORMAL")
         self._per_sig_cap = per_sig_cap
         self._total_cap = total_cap
         self._runs_cap = runs_cap
         self._since_prune = 0
-        self._init_schema()
+        try:
+            self._open(path)
+        except sqlite3.OperationalError:
+            raise  # locked, read-only or out of space: the file itself may be fine
+        except sqlite3.DatabaseError as error:
+            aside = f"{path}.corrupt-{time.strftime('%Y%m%d-%H%M%S')}"
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(path + suffix):
+                    os.replace(path + suffix, aside + suffix)
+            print(f"[workflow-eta] history database was unreadable ({error}); "
+                  f"moved to {aside} and started a new one")
+            self._open(path)
+
+    def _open(self, path):
+        self._db = sqlite3.connect(path, check_same_thread=False)
+        try:
+            self._db.execute("PRAGMA journal_mode=WAL")
+            self._db.execute("PRAGMA synchronous=NORMAL")
+            self._init_schema()
+        except sqlite3.DatabaseError:
+            self._db.close()
+            raise
 
     # ---------------------------------------------------------------- schema
     def _init_schema(self):
@@ -184,6 +202,9 @@ class WorkflowETAHistory:
                     duration REAL, metadata TEXT);
                 CREATE INDEX IF NOT EXISTS ix_runtime_shape ON runtime_runs(class_type,recipe,input_sig,node_id,device,cold,id);
                 CREATE INDEX IF NOT EXISTS ix_runtime_profile ON runtime_runs(class_type,static_sig,node_id,device,cold,id);
+                CREATE TABLE IF NOT EXISTS run_nodes (
+                    id INTEGER PRIMARY KEY, graph_sig TEXT, device TEXT, nodes TEXT);
+                CREATE INDEX IF NOT EXISTS ix_run_nodes ON run_nodes(graph_sig,device,id);
                 CREATE TABLE IF NOT EXISTS runs (
                     id INTEGER PRIMARY KEY, ts REAL, prompt_id TEXT, duration REAL,
                     n_nodes INTEGER, n_cached INTEGER, cold INTEGER, graph_sig TEXT, device TEXT);
@@ -201,6 +222,9 @@ class WorkflowETAHistory:
                     self._db.execute(f"ALTER TABLE runs ADD COLUMN {name} {definition}")
             self._db.execute("CREATE INDEX IF NOT EXISTS ix_runs_graph ON runs (graph_sig, cold, device, id)")
             for table in ("node_runs", "sampler_runs"):
+                if "chain" not in {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}:
+                    self._db.execute(f"ALTER TABLE {table} ADD COLUMN chain TEXT")
+                self._db.execute(f"CREATE INDEX IF NOT EXISTS ix_{table}_chain ON {table} (class_type, sig, chain, cold, id)")
                 columns = {row[1] for row in self._db.execute(f"PRAGMA table_info({table})")}
                 if "node_id" not in columns:
                     self._db.execute(f"ALTER TABLE {table} ADD COLUMN node_id TEXT")
@@ -217,7 +241,7 @@ class WorkflowETAHistory:
                                      ("resolution_sig", "TEXT"), ("batch_sig", "TEXT"),
                                      ("width", "INTEGER"), ("height", "INTEGER"), ("batch", "INTEGER"),
                                      ("frames_sig", "TEXT"), ("frames", "INTEGER"),
-                                     ("video_sig", "TEXT"), ("reference_frames", "INTEGER")):
+                                     ("video_sig", "TEXT"), ("reference_frames", "INTEGER"), ("profile", "TEXT")):
                 if name not in sampler_columns:
                     self._db.execute(f"ALTER TABLE sampler_runs ADD COLUMN {name} {definition}")
             self._db.execute("CREATE INDEX IF NOT EXISTS ix_video_family ON sampler_runs (class_type,video_sig,steps,cold,device,node_id,id)")
@@ -273,7 +297,7 @@ class WorkflowETAHistory:
         seconds, low, high = _workflow_eta_interval(values, tier, self.HALF_LIFE)
         return {"seconds": seconds, "low": low, "high": high, "n": len(values), "tier": tier}
 
-    def record_completed_run(self, records, prompt_id, duration, n_nodes, n_cached, cold, device="", pressure=None, graph_sig=None):
+    def record_completed_run(self, records, prompt_id, duration, n_nodes, n_cached, cold, device="", pressure=None, graph_sig=None, ran=None):
         """Atomically save all measurements for a successful run."""
         stamp = time.time()
         node_rows, sampler_rows = [], []
@@ -282,7 +306,7 @@ class WorkflowETAHistory:
             state = int(bool(rec["cold"]))
             if _workflow_eta_valid(rec["duration"]):
                 node_rows.append((stamp, cls, sig, model_key, device, state,
-                                  None if pressure is None else int(pressure), rec["duration"], None, str(rec["node"])))
+                                  None if pressure is None else int(pressure), rec["duration"], None, str(rec["node"]), rec.get("chain")))
             if rec["sampler"]:
                 steps, first, rate = rec["sampler"]
                 if (_workflow_eta_valid(first, allow_zero=True) and _workflow_eta_valid(rate)
@@ -291,14 +315,15 @@ class WorkflowETAHistory:
                     shape = rec.get("shape_plan") or {}
                     sampler_rows.append((stamp, cls, sig, model_key, device, state,
                                          None if pressure is None else int(pressure), int(steps), first, rate, None, str(rec["node"]), rec.get("step_sig"), rec.get("tail", 0.),
-                        shape.get("resolution_sig"),shape.get("batch_sig"),shape.get("width"),shape.get("height"),shape.get("batch"),shape.get("frames_sig"),shape.get("frames"),shape.get("video_sig"),shape.get("reference_frames")))
+                        shape.get("resolution_sig"),shape.get("batch_sig"),shape.get("width"),shape.get("height"),shape.get("batch"),shape.get("frames_sig"),shape.get("frames"),shape.get("video_sig"),shape.get("reference_frames"), rec.get("chain"),
+                        json.dumps(rec["profile"]) if rec.get("profile") else None))
         with self._lock, self._db:
             self._db.executemany(
-                "INSERT INTO node_runs (ts,class_type,sig,model_key,device,cold,pressure,duration,work,node_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?)", node_rows)
+                "INSERT INTO node_runs (ts,class_type,sig,model_key,device,cold,pressure,duration,work,node_id,chain) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)", node_rows)
             self._db.executemany(
-                "INSERT INTO sampler_runs (ts,class_type,sig,model_key,device,cold,pressure,steps,t_first,step_time,work,node_id,step_sig,tail,resolution_sig,batch_sig,width,height,batch,frames_sig,frames,video_sig,reference_frames) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", sampler_rows)
+                "INSERT INTO sampler_runs (ts,class_type,sig,model_key,device,cold,pressure,steps,t_first,step_time,work,node_id,step_sig,tail,resolution_sig,batch_sig,width,height,batch,frames_sig,frames,video_sig,reference_frames,chain,profile) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", sampler_rows)
             for rec in records:
                 observation=rec.get('runtime')
                 if observation and _workflow_eta_valid(rec['duration']):
@@ -320,6 +345,11 @@ class WorkflowETAHistory:
                         self._db.execute("UPDATE runtime_runs SET family=?,shape_key=?,axis_key=?,steps=?,axis_value=?,first=?,rate=?,tail=?,frame_key=?,effective_frames=? WHERE id=?",
                             (plan['family'],plan['shape_key'],plan['axis_key'],plan['steps'],plan['axis_value'],
                              sampler[1],sampler[2],rec.get('runtime_tail',0.),plan.get('frame_key'),plan.get('effective_frames'),runtime_row))
+            if graph_sig and ran:
+                self._db.execute("INSERT INTO run_nodes (graph_sig,device,nodes) VALUES (?,?,?)",
+                    (graph_sig, device, json.dumps(sorted(ran))))
+                self._db.execute("DELETE FROM run_nodes WHERE id <= (SELECT MAX(id) FROM run_nodes) - ?",
+                    (self._runs_cap,))
             if _workflow_eta_valid(duration):
                 self._db.execute(
                     "INSERT INTO runs (ts,prompt_id,duration,n_nodes,n_cached,cold,graph_sig,device) VALUES (?,?,?,?,?,?,?,?)",
@@ -398,6 +428,12 @@ class WorkflowETAHistory:
         high=_workflow_eta_weighted_quantile(values,.9,self.HALF_LIFE)*1.1
         prediction=dict(seconds=seconds,low=low,high=high,n=len(values),tier='runtime-exact' if len(values)>=3 else 'runtime-few')
         return self.calibrate_runtime(prediction,class_type,recipe,cold,device,node_id)
+
+    def recent_run_nodes(self, graph_sig, device="", limit=8):
+        with self._lock:
+            rows = self._db.execute("SELECT nodes FROM run_nodes WHERE graph_sig=? AND device=? ORDER BY id DESC LIMIT ?",
+                (graph_sig, device, limit)).fetchall()
+        return [set(json.loads(row[0])) for row in rows]
 
     def calibrate_runtime(self,prediction,cls,recipe,cold,device,node_id):
         with self._lock:
@@ -557,8 +593,46 @@ class WorkflowETAHistory:
         if prediction:prediction.update(tier='runtime-profile',runtime_recipe=rows[0][0])
         return prediction
 
-    def predict_node(self, class_type, sig, cold, device="", node_id=None, pressure=None, model_key=""):
+    def _chain_rows(self, class_type, sig, chain, cold, device, node_id):
+        """Durations measured with the same upstream patch chain, this node first."""
+        for identity in ((node_id, None) if node_id is not None else (None,)):
+            where = "class_type=? AND sig=? AND chain=? AND cold=? AND device=?"
+            params = [class_type, sig, chain, int(bool(cold)), device]
+            if identity is not None:
+                where += " AND node_id=?"
+                params.append(str(identity))
+            with self._lock:
+                rows = self._db.execute(f"SELECT duration FROM node_runs WHERE {where} ORDER BY id DESC LIMIT 50", params).fetchall()
+            if rows:
+                prefix = "node-" if identity is not None else ""
+                return rows, prefix + ("exact" if len(rows) >= 3 else "few")
+        return [], "none"
+
+    def step_profiles(self, class_type, sig, chain, steps, cold, device, node_id, limit=5):
+        """Recorded per-step patterns for this patch chain: same signature first."""
+        if not chain:
+            return []
+        for same in (True, False):
+            where = "class_type=? AND chain=? AND steps=? AND cold=? AND device=? AND node_id=? AND profile IS NOT NULL"
+            params = [class_type, chain, int(steps), int(bool(cold)), device, str(node_id)]
+            if same:
+                where += " AND sig=?"
+                params.append(sig)
+            with self._lock:
+                rows = self._db.execute(f"SELECT profile FROM sampler_runs WHERE {where} ORDER BY id DESC LIMIT ?",
+                                        params + [limit]).fetchall()
+            if rows:
+                return [json.loads(row[0]) for row in rows]
+        return []
+
+    def predict_node(self, class_type, sig, cold, device="", node_id=None, pressure=None, model_key="", chain=None):
         """Return {'seconds','low','high','n','tier'}; seconds is None when no data."""
+        if chain:
+            rows, tier = self._chain_rows(class_type, sig, chain, cold, device, node_id)
+            if rows:
+                seconds, low, high = _workflow_eta_interval([r[0] for r in rows], tier, self.HALF_LIFE)
+                return {"seconds": seconds, "low": low, "high": high, "n": len(rows),
+                        "tier": tier, "chain_match": True}
         rows, tier = self._ladder("node_runs", "duration", class_type, sig, cold, device, node_id, pressure, model_key)
         if not rows:
             return {"seconds": None, "low": None, "high": None, "n": 0, "tier": "none"}

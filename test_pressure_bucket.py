@@ -5,7 +5,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workflow_eta_history import WorkflowETAHistory, SCHEMA_VERSION
 from workflow_eta_tracker import _workflow_eta_pressure_bucket
 
-assert SCHEMA_VERSION == 11
+assert SCHEMA_VERSION == 12
 
 # bucket mapping
 assert _workflow_eta_pressure_bucket(None) is None

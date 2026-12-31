@@ -1,6 +1,8 @@
 """The desktop-panel launcher runs the bundled panel with a PySide6-capable interpreter, follows the
 requesting server's URL, and reports launch failures instead of claiming success."""
 import json
+import threading
+import asyncio
 import os
 import stat
 import sys
@@ -195,6 +197,49 @@ if web is not None:
                 status, body = await report(data=b"not json at all")
                 assert status == 400, (status, body)
                 assert package._workflow_eta_tracker.theme == "forest", "a rejected report changes nothing"
+                # write routes: local machine only, small bodies, readable errors for bad encodings
+                for route, good in (("/workflow/eta/theme", {"theme": "ember"}), ("/workflow/eta/copy_log", {"enabled": False})):
+                    real_is_local = module._workflow_eta_is_local_request
+                    module._workflow_eta_is_local_request = lambda request: False
+                    response = await client.post(route, json=good)
+                    assert response.status == 403, (route, response.status)
+                    module._workflow_eta_is_local_request = real_is_local
+                    assert (await client.post(route, data=b"[" * 100000)).status == 413, route
+
+                    async def chunks():
+                        for _ in range(20):
+                            yield b"x" * 1000
+                    assert (await client.post(route, data=chunks())).status == 413, route
+                    for encoding in ("gzip", "deflate"):
+                        response = await client.post(route, data=b"junk", headers={"Content-Encoding": encoding})
+                        assert response.status == 400, (route, encoding, response.status)
+                    assert (await client.post(route, data=b"[" * 4000)).status == 400, route
+                assert package._workflow_eta_tracker.theme == "forest", "refused requests change nothing"
+
+                # the panel URL comes from the socket, not the Host header; one launch at a time
+                module._workflow_eta_panel_command = command_for
+                release = threading.Event()
+                started = []
+
+                def slow_launch(command):
+                    started.append(command)
+                    release.wait(5)
+
+                module._workflow_eta_launch_panel = slow_launch
+                spoof = {"Host": "attacker.example:9999"}
+                first = asyncio.ensure_future(client.post("/workflow/eta/open_panel", data=b"{}", headers=spoof))
+                for _ in range(200):
+                    if started:
+                        break
+                    await asyncio.sleep(0.01)
+                second = await client.post("/workflow/eta/open_panel", data=b"{}")
+                assert second.status == 200 and "already" in (await second.json())["message"]
+                release.set()
+                assert (await first).status == 200 and len(started) == 1, started
+                assert seen["url"] == f"http://127.0.0.1:{port}", seen
+                module._workflow_eta_launch_panel = lambda command: None
+                assert (await click())[0] == 200 and seen["url"] == f"http://127.0.0.1:{port}", "the launch lock is released"
+
                 response = await client.get("/workflow/eta/panel")
                 page = await response.text()
                 assert response.status == 200 and "__WORKFLOW_ETA_THEMES__" not in page

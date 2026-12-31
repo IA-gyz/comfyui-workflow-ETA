@@ -87,6 +87,20 @@ try:
     QT=True
 except ImportError:QT=False
 
+class HardeningTests(unittest.TestCase):
+    def test_port_zero_is_rejected(self):
+        from panel_model import server_url
+        with self.assertRaises(ValueError):server_url('http://127.0.0.1:0')
+
+    def test_oversized_numbers_do_not_freeze_the_view(self):
+        from panel_model import Snapshot,PANEL_FIELDS
+        huge=10**400
+        for field in PANEL_FIELDS:
+            if field in ('state','theme','eta_detail','queue','current_node_eta'):continue
+            snap=Snapshot();snap.accept({'state':'running','elapsed':1,'remaining':2,field:huge},0.);snap.view(0.)
+        snap=Snapshot();snap.accept({'state':'running','queue':{'pending':huge},'eta_detail':{'provisional_remaining':huge},
+            'current_node_eta':{'class':'K','value':huge,'max':huge,'remaining':huge,'pending':huge}},0.);snap.view(0.)
+
 @unittest.skipUnless(QT,'PySide6 required for Qt/network tests')
 class QtTests(unittest.TestCase):
     @classmethod
@@ -95,6 +109,17 @@ class QtTests(unittest.TestCase):
         until=time.monotonic()+seconds
         while not predicate() and time.monotonic()<until:QTest.qWait(10)
         self.assertTrue(predicate(),'Timed out waiting for Qt event')
+    def test_broken_lock_is_recovered(self):
+        import os
+        foreign='999999\nworkflow-eta-panel\nsome-other-host\n\n\n'
+        for text,age,expected in (('junk',60,True),('',60,True),(foreign,60,True),('junk',0,False)):
+            with tempfile.TemporaryDirectory() as tmp:
+                instance=SingleInstance('t',directory=tmp);path=Path(instance.lock.fileName());path.write_text(text)
+                stamp=time.time()-age;os.utime(path,(stamp,stamp))
+                self.assertEqual(instance.acquire(),expected,(text,age));instance.close()
+        with tempfile.TemporaryDirectory() as tmp:
+            first=SingleInstance('t',directory=tmp);second=SingleInstance('t',directory=tmp)
+            self.assertTrue(first.acquire());self.assertFalse(second.acquire(),'a live lock is never removed');first.close()
     def test_theme_compact_and_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings=QSettings(tmp+'/panel.ini',QSettings.Format.IniFormat)

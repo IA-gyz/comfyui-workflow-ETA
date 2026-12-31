@@ -98,7 +98,9 @@ const WORKFLOW_BAR_ANIMATIONS = {
 function workflowBarAnimation(value) { return Object.hasOwn(WORKFLOW_BAR_ANIMATIONS, value) ? value : "stripes"; }
 let workflowAnimationFrame = 0;
 let workflowLastFrame = 0;
-const workflowReducedMotion = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)");
+const workflowReducedMotion = (() => {
+    try { return globalThis.matchMedia?.("(prefers-reduced-motion: reduce)"); } catch { return undefined; }
+})();
 // Nodes 2.0 (setting Comfy.VueNodes.Enabled) renders node bodies with the Vue/DOM engine and skips canvas drawing:
 // drawNode() returns early, so onDrawForeground never runs and the canvas display below is dead under it. The mode
 // can be toggled while the page is open, so it is feature-detected at call time via the LiteGraph global.
@@ -732,9 +734,22 @@ async function restoreWorkflowETA() {
         if (request === snapshotRequest && connected && (version === revision || payload.log_session === workflowLogSession)) mergeWorkflowLogs(payload);
         // Never overwrite a fresher WebSocket event or a later request.
         if (version === revision && request === snapshotRequest && connected) updateWorkflowETA(payload);
+        return true;
     } catch (error) {
         console.debug("[workflow-eta] status unavailable", error);
     }
+}
+
+// After a reconnect, keep the current run on screen until the server says otherwise. Only
+// when status stays unreachable is the old state dropped, since it can no longer be trusted.
+async function resyncWorkflowETA() {
+    const version = revision;
+    for (const delay of [0, 1000, 3000]) {
+        if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+        if (!connected || version !== revision) return;  // a newer event has already taken over
+        if (await restoreWorkflowETA()) return;
+    }
+    if (connected && version === revision) updateWorkflowETA({ state: "idle" });
 }
 
 app.registerExtension({
@@ -769,6 +784,8 @@ app.registerExtension({
             onRemoved() {
                 if(workflowWatchDialog?._workflowOwner===this)workflowWatchDialog.close();
                 displays.delete(this);
+                // The report timer is shared, so cancel it only when no display is left to report.
+                if (!displays.size && typeof clearTimeout === "function") clearTimeout(workflowThemeReportTimer);
                 destroyWorkflowDOMWidget(this);
                 this._workflowSettingsDialog?.close();
                 this._workflowLogCache=null;
@@ -1122,8 +1139,8 @@ app.registerExtension({
         api.addEventListener("reconnecting", () => { connected = false; revision++; for (const n of displays) { n.setDirtyCanvas(true, false); syncWorkflowDOMWidget(n); } });
         api.addEventListener("reconnected", () => {
             connected = true;
-            updateWorkflowETA({ state: "idle" });
-            restoreWorkflowETA();
+            for (const n of displays) { n.setDirtyCanvas(true, false); syncWorkflowDOMWidget(n); }
+            resyncWorkflowETA();
         });
         document.addEventListener("visibilitychange", scheduleWorkflowBarAnimation);
         workflowReducedMotion?.addEventListener?.("change", () => {

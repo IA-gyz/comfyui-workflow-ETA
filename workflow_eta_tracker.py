@@ -9,6 +9,8 @@ ComfyUI-specific imports are lazy so this module can be tested standalone.
 """
 import json
 import os
+import re
+import hashlib
 import math
 from collections import deque
 import statistics
@@ -45,7 +47,7 @@ WORKFLOW_ETA_THEMES = {
 # Package version (kept equal to the README title by test_panel_contract.py) and the version of the
 # /workflow/eta/status payload contract. Raise STATUS_SCHEMA only for a change older consumers cannot
 # read (removed or re-typed fields); adding fields does not need it. The desktop panel compares it.
-WORKFLOW_ETA_VERSION = "0.2.37"
+WORKFLOW_ETA_VERSION = "0.2.38"
 # The node inspector's watched data is most of every payload but rarely changes within a run, so a push carries only the
 # parts that changed, and the complete data on the first push of a run, on completion and at least this often (seconds),
 # so a page that missed a push heals itself. The status endpoint always serves the complete data.
@@ -83,6 +85,91 @@ def _workflow_eta_reachable(graph, outputs):
                 stack.append(str(value[0]))
     return seen
 
+
+
+def _workflow_eta_branches(node):
+    """(true_keys, false_keys) for a lazy boolean switch, else None."""
+    cls = node.get("class_type")
+    if cls in ("ComfySwitchNode", "LazySwitchKJ"):
+        return ("on_true",), ("on_false",)
+    if cls == "Magik.SimpleSwitch":
+        return ("TRUE",), ("FALSE",)
+    if cls == "MagikComboSwitch":
+        keys = node.get("inputs") or {}
+        return (tuple(k for k in keys if k.startswith("on_true_")),
+                tuple(k for k in keys if k.startswith("on_false_")))
+    return None
+
+
+def _workflow_eta_active(graph, outputs, drop_unresolved=False):
+    """Reachability that follows only the selected side of lazy switches.
+
+    A condition that cannot be resolved keeps both sides, or neither side with
+    drop_unresolved (used to find the nodes that depend on that condition)."""
+    seen, stack = set(), [str(o) for o in outputs] if outputs else list(graph)
+    while stack:
+        nid = stack.pop()
+        if nid in seen or nid not in graph:
+            continue
+        seen.add(nid)
+        node = graph[nid]
+        skip = ()
+        branches = _workflow_eta_branches(node)
+        if branches:
+            condition = _workflow_eta_literal(graph, (node.get("inputs") or {}).get("switch"))
+            if isinstance(condition, bool):
+                skip = branches[1 if condition else 0]
+            elif drop_unresolved:
+                skip = branches[0] + branches[1]
+        for key, value in (node.get("inputs") or {}).items():
+            if key not in skip and _workflow_eta_is_link(value):
+                stack.append(str(value[0]))
+    return seen
+
+
+_CHAIN_SKIP_KEYS = ("positive", "negative", "conditioning", "latent", "latent_image", "noise", "cond1", "cond2")
+_CHAIN_TEXT_KEY = re.compile(r"title|comment|label|^text|prompt|filename|filepath|path$", re.I)
+
+
+def _workflow_eta_patch_chain(graph, nid):
+    """Fingerprint of what feeds a sampler's model, guider, sampler and sigmas.
+
+    Model patches (step caching, attention backends, accelerators) change timing
+    without touching the sampler's own widgets. Switches are followed to their
+    selected input, so rewiring through them does not split history."""
+    node = graph.get(nid) or {}
+    stack = [str(value[0]) for key, value in (node.get("inputs") or {}).items()
+             if key not in _CHAIN_SKIP_KEYS and _workflow_eta_is_link(value)]
+    seen, parts = set(), []
+    while stack:
+        current = stack.pop()
+        if current in seen or current not in graph:
+            continue
+        seen.add(current)
+        entry = graph[current]
+        cls, inputs = entry.get("class_type", ""), entry.get("inputs") or {}
+        if cls.startswith("Any Switch"):
+            links = [inputs[key] for key in sorted(inputs) if _workflow_eta_is_link(inputs[key])]
+            stack.extend(str(link[0]) for link in links[:1])
+            continue
+        skip = ()
+        branches = _workflow_eta_branches(entry)
+        if branches:
+            condition = _workflow_eta_literal(graph, inputs.get("switch"))
+            if isinstance(condition, bool):
+                skip = branches[1 if condition else 0] + ("switch",)
+        literals = {}
+        for key, value in inputs.items():
+            if _workflow_eta_is_link(value):
+                if key not in skip and key not in _CHAIN_SKIP_KEYS:
+                    stack.append(str(value[0]))
+            elif (key not in ("seed", "noise_seed", "control_after_generate", "control_before_generate")
+                    and not _CHAIN_TEXT_KEY.search(key)
+                    and not (isinstance(value, str) and len(value) > 160)):
+                literals[key] = value
+        if not branches:
+            parts.append(json.dumps([cls, literals], sort_keys=True, default=str))
+    return hashlib.sha1("\n".join(sorted(parts)).encode()).hexdigest()[:16]
 
 
 def _workflow_eta_model_lineage(graph, nid):
@@ -244,6 +331,9 @@ def _workflow_eta_literal(graph, value, seen=None, video_info=None, allow_estima
         if key=="frames" and not loaded.get("exact_frames"):
             return loaded.get("estimated_frames") if allow_estimated_video else None
         return loaded.get(key)
+    if cls == "Magik.Toggle" and slot == 0:
+        value = resolve(inputs.get("value"))
+        return value if isinstance(value, bool) else None
     if cls in ("ComfySwitchNode", "LazySwitchKJ") and slot == 0:
         switch = resolve(inputs.get("switch"))
         if not isinstance(switch, bool):
@@ -870,6 +960,36 @@ def _workflow_eta_ema_rate(cur):
     if not calls or ema_dn <= 0:
         return None
     return ema_dt / ema_dn
+
+
+def _workflow_eta_profile_remaining(cur, now):
+    """Remaining time from a recorded per-step pattern, rescaled to the current speed.
+
+    Handles uneven samplers (step caching, second-order solvers, staged schedules)
+    and the time spent after the last step. Returns None when no recorded pattern
+    matches what has been observed, so the caller keeps the live-rate estimate."""
+    ticks = list(cur["ticks"])
+    k = len(ticks)
+    # Needs an unbroken 1..k sequence of progress values.
+    if not k or cur.get("repeated") or ticks[0][1] != 1 or ticks[-1][1] != k:
+        return None
+    elapsed = ticks[-1][0] - ticks[0][0]
+    best = None
+    for profile in cur.get("profiles") or ():
+        times = profile["t"]
+        if len(times) != cur["max"]:
+            continue
+        reference, scale, error = times[k - 1], 1.0, 0.0
+        if reference > 1e-6:
+            raw = elapsed / reference
+            scale = raw
+            error = (sum(abs((ticks[i][0] - ticks[i - 1][0]) - raw * (times[i] - times[i - 1]))
+                         for i in range(1, k)) / elapsed) if elapsed > 1e-6 else 1.0
+        if best is None or error < best[0]:  # ties keep the newest
+            best = (error, scale * (times[-1] - reference) + profile["tail"])
+    if best is None or (k >= 3 and best[0] > 0.35):
+        return None
+    return max(best[1] - (now - ticks[-1][0]), 0.0)
 
 
 # Only known single-pass sampler/scheduler interfaces are extrapolated.
@@ -1684,6 +1804,7 @@ class WorkflowETATracker:
         superseded = self.backgrounded.pop(pid, None)  # a re-queued prompt replaces its own backgrounded run
         if superseded is not None:
             self._log(f"run {str(pid)[:8]} backgrounded entry replaced by a re-queued execution")
+            self._salvage(superseded)
         graph, outputs = self.find_prompt_fn(pid)
         resident = self.resident_fn()
         run = types.SimpleNamespace(
@@ -1692,7 +1813,8 @@ class WorkflowETATracker:
             node_cold={}, done=[], cur=None, samples=deque(maxlen=4096), initial=None, approximate=not graph,
             pressure=None, progress_state={}, host_internals=set(), resident_now=set(), machine_last=None,
         )
-        run.reach = _workflow_eta_reachable(run.graph, outputs) if graph else set()
+        run.static_reach = _workflow_eta_reachable(run.graph, outputs) if graph else set()
+        run.reach = _workflow_eta_active(run.graph, outputs) if graph else set()
         roots=[str(value[0]) for node in run.graph.values() for key,value in (node.get('inputs') or {}).items()
                if key in _WORKLOAD_KEYS and _workflow_eta_is_link(value)]
         run.value_dependencies=_workflow_eta_reachable(run.graph,roots) if roots else set()
@@ -1709,7 +1831,9 @@ class WorkflowETATracker:
         run = self._mine(data)
         if run is None:
             return
-        run.cached = {str(n) for n in data.get("nodes", [])} & run.reach
+        reported = {str(n) for n in data.get("nodes", [])}
+        run.cached = reported & run.reach
+        run.cached_static = reported & getattr(run, "static_reach", run.reach)
         run.todo = run.reach - run.cached
         # Metadata and predictions are unchanged by cache pruning.
         for nid,shape in run.shape_plans.items():
@@ -1758,6 +1882,8 @@ class WorkflowETATracker:
             if meta is None:
                 run.approximate = True  # expanded/unknown node: timed but not recorded
         hist_step = None
+        if meta and nid not in run.preds:  # pruned branch that ran after all
+            run.preds[nid] = self._workflow_eta_node_prediction(run, nid)
         if meta:
             prediction = run.preds.get(nid) or {}
             hist_step = prediction.get("step_time")
@@ -1770,6 +1896,10 @@ class WorkflowETATracker:
                     hist_step = stats["step_time"]
         run.cur = {"node": nid, "t0": now, "ticks": deque(maxlen=128), "max": 0, "hist_step": hist_step,
                    "first_tick": None, "first_value": None, "repeated": False, "host": host}
+        plan = run.step_plans.get(nid)
+        if host is None and meta and meta[0] in _SAMPLER_CLASSES and plan:
+            run.cur["profiles"] = self.hist.step_profiles(meta[0], meta[1], getattr(run, "chains", {}).get(nid),
+                plan["steps"], run.node_cold.get(nid, False), self.device, nid)
         eta = self._workflow_eta(run, now)
         label = meta[0] if meta else (f"subgraph node of {host}" if host else "?")
         prediction = run.preds.get(nid) or {}
@@ -1887,6 +2017,23 @@ class WorkflowETATracker:
             self._log(f"run {str(oldest.prompt_id)[:8]} dropped: too many overlapping runs")
         self._log(f"run {str(run.prompt_id)[:8]} kept tracking in background ({reason})")
 
+    def _salvage(self, run):
+        """Keep the measurements of nodes that finished in a run whose prompt id was reused.
+
+        Its later events can no longer be told apart from the new run's, so nothing about the run as
+        a whole is recorded: no total duration, no branch history, and not the unfinished node."""
+        records = [dict(rec, cold=run.node_cold.get(rec["node"], False)) for rec in run.done if rec["meta"]]
+        if not records:
+            return
+        try:
+            self.hist.record_completed_run(records, run.prompt_id, None, len(run.done), len(run.cached),
+                                           False, self.device, pressure=getattr(run, "pressure", None))
+        except Exception as error:  # the new run must still start
+            self._log(f"could not save timings of the replaced run: {type(error).__name__}")
+            return
+        self._queue_cache = None
+        self._log(f"run {str(run.prompt_id)[:8]} replaced: kept timings of {len(records)} finished nodes")
+
     def _pop_backgrounded(self, run):
         self.backgrounded.pop(getattr(run, "prompt_id", None), None)
         self._promote_next()
@@ -1905,9 +2052,11 @@ class WorkflowETATracker:
         if refresh_sources:run.video_sources = _workflow_eta_collect_videos(run.graph)
         workloads = _workflow_eta_workload_lineage(run.graph,video_info=run.video_sources)
         run.workloads=workloads
+        run.chains = {nid: _workflow_eta_patch_chain(run.graph, nid) for nid, node in run.graph.items()
+                      if node.get("class_type") in _SAMPLER_CLASSES}
         run.model_map = _workflow_eta_model_map(run.graph)
         run.workload_unknown = {nid for nid, (_, unknown) in workloads.items() if unknown}
-        for nid in run.reach:
+        for nid in getattr(run, "static_reach", run.reach):
             node = run.graph.get(nid) or {}
             cls = node.get("class_type")
             if cls:
@@ -1916,7 +2065,7 @@ class WorkflowETATracker:
                 models = set(run.model_map.get(nid, ()))
                 run.node_cold[nid] = bool(models) and (
                     not run.resident0 or not models.issubset(self.last_models))
-        for nid in run.reach:
+        for nid in getattr(run, "static_reach", run.reach):
             video = _workflow_eta_video_plan(run, nid, workloads)
             plan = _workflow_eta_sampler_plan(run, nid, workloads, explicit_video=video is not None)
             if plan is not None:
@@ -1924,6 +2073,8 @@ class WorkflowETATracker:
                 shape = video or _workflow_eta_shape_plan(run,nid,workloads)
                 if shape is not None:
                     run.shape_plans[nid] = shape
+        run.graph_sig = make_workflow_eta_graph_signature(run.graph, run.model_map, workloads)
+        self._prune_unrun_branches(run)
         for nid in run.todo:
             if run.meta.get(nid):
                 run.preds[nid] = self._workflow_eta_node_prediction(run, nid)
@@ -1932,7 +2083,6 @@ class WorkflowETATracker:
             if shape.get("frame_count_estimated"):
                 self._log(f"node {nid}: frame count estimated from duration/FPS; approximate calibration kept separate from exact frame counts")
         run.cold_pred = any(run.node_cold.get(nid, False) for nid in run.todo)
-        run.graph_sig = make_workflow_eta_graph_signature(run.graph, run.model_map, workloads)
         run.graph_pred = self.hist.predict_run(run.graph_sig, run.cold_pred, self.device, full_only=True)
         run.watch_rows = _workflow_eta_watch_rows(run,workloads,self.device)
         run.watch_baseline = self.watch_baseline
@@ -1942,7 +2092,8 @@ class WorkflowETATracker:
         meta = run.meta.get(nid)
         if not meta:
             return None
-        prediction = self.hist.predict_node(meta[0], meta[1], run.node_cold.get(nid, False), self.device, node_id=nid, pressure=getattr(run,"pressure",None), model_key=meta[2])
+        chain = getattr(run, "chains", {}).get(nid)
+        prediction = self.hist.predict_node(meta[0], meta[1], run.node_cold.get(nid, False), self.device, node_id=nid, pressure=getattr(run,"pressure",None), model_key=meta[2], **({"chain": chain} if chain else {}))
         if nid in run.step_plans and prediction["tier"] not in ("node-exact", "node-few", "exact", "few"):
             plan = run.step_plans[nid]
             scaled = self.hist.predict_sampler_steps(meta[0], plan["step_sig"], plan["steps"], run.node_cold.get(nid, False), self.device, nid, pressure=getattr(run,"pressure",None))
@@ -1981,7 +2132,7 @@ class WorkflowETATracker:
             if profile and profile.pop("runtime_recipe",None)==self._runtime_recipe(run,nid):prediction=profile
         if nid not in run.step_plans:
             media=self._project_media_history(run,nid)
-            if media and prediction.get('tier') not in ('node-exact','exact','runtime-exact','runtime-profile'):
+            if media and not prediction.get('chain_match') and prediction.get('tier') not in ('node-exact','exact','runtime-exact','runtime-profile'):
                 prediction=media
         return prediction
 
@@ -2023,6 +2174,10 @@ class WorkflowETATracker:
 
     def _current_remaining(self, run, cur, pred, now):
         ticks = cur["ticks"]
+        profiled = _workflow_eta_profile_remaining(cur, now)
+        cur["profiled"] = profiled is not None
+        if profiled is not None:
+            return profiled
         if ticks and cur["max"] >= 2 and not cur.get("repeated", False):
             left = max(cur["max"] - ticks[-1][1], 0)
             # tqdm-style smoothing from the first measured interval onwards: the live rate
@@ -2074,7 +2229,10 @@ class WorkflowETATracker:
                 remaining += rem
                 rates=_workflow_eta_progress_rates(cur)
                 live = len(rates) >= 3 and cur["max"] >= 2 and not cur.get("repeated", False)
-                if live:
+                if cur.get("profiled"):
+                    live = True
+                    low+=rem*.85;high+=rem*1.15
+                elif live:
                     center=_workflow_eta_ema_rate(cur) or statistics.median(rates[-10:])
                     spread=max(.1,(max(rates[-10:])-min(rates[-10:]))/center) if center>0 else .5
                     low+=max(0.,rem*(1-spread));high+=rem*(1+spread)+center
@@ -2245,6 +2403,20 @@ class WorkflowETATracker:
             "provisional_notes":list(dict.fromkeys(guesses)),"graph_incomplete":run.approximate}
 
     # -------------------------------------------------------------- results
+    def _prune_unrun_branches(self, run):
+        """For switches decided at runtime, drop branch nodes that recent runs never ran."""
+        if not getattr(run, "outputs", None):
+            return
+        optional = run.reach - _workflow_eta_active(run.graph, run.outputs, drop_unresolved=True)
+        if not optional:
+            return
+        past = self.hist.recent_run_nodes(run.graph_sig, self.device)
+        if len(past) < 3:
+            return
+        never = optional - set().union(*past)
+        run.reach -= never
+        run.todo -= never
+
     def _finish_node(self, run, now):
         cur = run.cur
         if cur is None:
@@ -2261,9 +2433,10 @@ class WorkflowETATracker:
         rates = _workflow_eta_progress_rates(cur)
         if (host is None and meta and meta[0] in _SAMPLER_CLASSES and cur["max"] >= 2 and rates and not cur.get("repeated", False)
                 and cur.get("first_tick") is not None):
-            # Recorded step stays a robust median: history trains future predictions,
-            # while live displays use the tqdm-style EMA to match the server log.
-            step = statistics.median(rates[-10:])
+            # Mean over the whole pass, so first + (steps - 1) * step reproduces the
+            # measured time even when a step cache skips most steps (a median would not).
+            ticks = cur["ticks"]
+            step = (ticks[-1][0] - ticks[0][0]) / (ticks[-1][1] - ticks[0][1])
             sampler = (cur["max"],
                        max(0.0, cur["first_tick"] - cur["t0"] - cur.get("pending_before_first", 0.0)),
                        step)
@@ -2283,6 +2456,10 @@ class WorkflowETATracker:
                 step_sig = plan["step_sig"]
             tail = max(0., now - ticks[-1][0]) if step_sig else 0.
             run.done.append({"node": nid, "duration": duration, "meta": meta, "sampler": sampler,
+                             "chain": getattr(run, "chains", {}).get(nid),
+                             "profile": ({"t": [round(t - ticks[0][0], 4) for t, _ in ticks], "tail": round(max(0., now - ticks[-1][0]), 4)}
+                                         if sampler and cur.get("first_value") == 1 and len(ticks) == cur["max"]
+                                         and ticks[-1][1] == cur["max"] and not cur.get("pending_total") else None),
                              "step_sig": step_sig, "tail": tail,
                              "shape_plan": run.shape_plans.get(nid) if step_sig else None,
                              "runtime":getattr(run,"runtime",{}).get(nid),
@@ -2363,7 +2540,8 @@ class WorkflowETATracker:
                    for rec in run.done if rec["meta"]]
         self.hist.record_completed_run(records, run.prompt_id, total,
                                        len(run.done), len(run.cached), cold, self.device,
-                                       pressure=getattr(run,"pressure",None), graph_sig=getattr(run,"graph_sig",None))
+                                       pressure=getattr(run,"pressure",None), graph_sig=getattr(run,"graph_sig",None),
+                                       ran={rec["node"] for rec in run.done} | run.cached | getattr(run, "cached_static", set()))
         self.last_summary = {"initial": run.initial, "actual": total, "cold": cold}
         init = f"{run.initial:.1f}s" if run.initial is not None else "n/a"
         n_cold = sum(bool(run.node_cold.get(rec["node"])) for rec in run.done if rec["meta"])
@@ -2773,6 +2951,45 @@ def _workflow_eta_panel_python(candidates=None):
     return None
 
 
+_MAX_REQUEST_BODY = 4096  # the write routes take a single short field
+
+
+async def _workflow_eta_read_json(request):
+    """(data, error_status). Reads at most _MAX_REQUEST_BODY bytes; never raises on a bad body."""
+    try:
+        if (request.content_length or 0) > _MAX_REQUEST_BODY:
+            return None, 413
+        body = b""
+        while True:  # the limit applies to the decoded stream, so chunked and compressed bodies count too
+            chunk = await request.content.read(_MAX_REQUEST_BODY + 1 - len(body))
+            if not chunk:
+                break
+            body += chunk
+            if len(body) > _MAX_REQUEST_BODY:
+                return None, 413
+        return json.loads(body), None
+    except Exception:  # bad encoding, bad UTF-8, bad JSON, excessive nesting
+        return None, 400
+
+
+def _workflow_eta_reject(web, message, failure):
+    """Error reply for a bad body. When the body itself was the problem, say the connection closes:
+    aiohttp drops it anyway, and a client reusing it would otherwise see its next request fail."""
+    response = web.json_response({"ok": False, "error": message}, status=failure or 400)
+    if failure:
+        response.force_close()
+    return response
+
+
+def _workflow_eta_server_url(request):
+    """The panel's target, taken from the socket this request arrived on, not the client's Host header."""
+    name = request.transport.get_extra_info("sockname")
+    host, port = str(name[0]).split("%")[0], name[1]
+    if host.startswith("::ffff:"):
+        host = host[7:]
+    return f"{request.scheme}://{'[' + host + ']' if ':' in host else host}:{port}"
+
+
 def _workflow_eta_panel_command(server_url, candidates=None):
     """Return (argv, None) that starts the bundled panel against server_url, or (None, reason)."""
     script = _workflow_eta_panel_script()
@@ -2837,15 +3054,14 @@ def install_workflow_eta():
 
     @PromptServer.instance.routes.post("/workflow/eta/theme")
     async def workflow_eta_theme(request):
-        # The node reports its colour theme so every panel can match it. Purely cosmetic and validated against the
-        # known themes, so unlike open_panel it is not limited to loopback (the browser may be on another machine).
-        try:
-            data = await request.json()
-            key = data.get("theme") if isinstance(data, dict) else None
-            if not isinstance(key, str) or key not in WORKFLOW_ETA_THEMES:
-                raise ValueError
-        except ValueError:
-            return web.json_response({"ok": False, "error": "theme must be one of: " + ", ".join(WORKFLOW_ETA_THEMES)}, status=400)
+        # The node reports its colour theme so every panel can match it. It is saved and pushed to all
+        # clients, so only this machine may change it.
+        if not _workflow_eta_is_local_request(request):
+            return web.json_response({"ok": False, "error": "The theme can only be changed from the local machine"}, status=403)
+        data, failure = await _workflow_eta_read_json(request)
+        key = data.get("theme") if isinstance(data, dict) else None
+        if failure or not isinstance(key, str) or key not in WORKFLOW_ETA_THEMES:
+            return _workflow_eta_reject(web, "theme must be one of: " + ", ".join(WORKFLOW_ETA_THEMES), failure)
         changed = tracker.set_theme(key)
         return web.json_response({"ok": True, "theme": key, "changed": changed})
 
@@ -2858,13 +3074,14 @@ def install_workflow_eta():
     async def workflow_eta_copy_log(request):
         # Runtime switch for the "Copy to comfyui.log" node-settings toggle: when ON, tracker log entries are also
         # printed to the ComfyUI log. The choice is saved, so it survives a ComfyUI restart.
-        try:
-            body = await request.json()
-        except Exception:
-            body = None
-        if not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
-            return web.json_response({"ok": False, "error": 'expected a JSON body like {"enabled": true}'}, status=400)
+        if not _workflow_eta_is_local_request(request):
+            return web.json_response({"ok": False, "error": "This setting can only be changed from the local machine"}, status=403)
+        body, failure = await _workflow_eta_read_json(request)
+        if failure or not isinstance(body, dict) or not isinstance(body.get("enabled"), bool):
+            return _workflow_eta_reject(web, 'expected a JSON body like {"enabled": true}', failure)
         return web.json_response({"ok": True, "copy_to_log": tracker.set_copy_to_log(body["enabled"])})
+
+    launching = []  # non-empty while a panel launch is in progress
 
     @PromptServer.instance.routes.post("/workflow/eta/open_panel")
     async def workflow_eta_open_panel(request):
@@ -2875,14 +3092,20 @@ def install_workflow_eta():
             import asyncio
             loop = asyncio.get_running_loop()
             # The panel follows the server this request reached, so a second ComfyUI on another port works.
-            server_url = str(request.url.origin())
-            # Interpreter probing and the launch settle wait block, so keep them off the event loop.
-            command, error = await loop.run_in_executor(None, _workflow_eta_panel_command, server_url)
-            if command is None:
-                return web.json_response({"ok": False, "error": error}, status=404)
-            launch_error = await loop.run_in_executor(None, _workflow_eta_launch_panel, command)
-            if launch_error:
-                return web.json_response({"ok": False, "error": launch_error}, status=500)
+            server_url = _workflow_eta_server_url(request)
+            if launching:
+                return web.json_response({"ok": True, "message": "The Workflow ETA Panel is already being opened"})
+            launching.append(True)
+            try:
+                # Interpreter probing and the launch settle wait block, so keep them off the event loop.
+                command, error = await loop.run_in_executor(None, _workflow_eta_panel_command, server_url)
+                if command is None:
+                    return web.json_response({"ok": False, "error": error}, status=404)
+                launch_error = await loop.run_in_executor(None, _workflow_eta_launch_panel, command)
+                if launch_error:
+                    return web.json_response({"ok": False, "error": launch_error}, status=500)
+            finally:
+                launching.clear()
         except Exception as failure:
             # Always answer with a readable reason (the node shows it as a toast), never a bare 500.
             tracker._log(f"open_panel failed: {failure!r}")

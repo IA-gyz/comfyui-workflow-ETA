@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-workflow-ETA"
-version = "0.2.37"
+version = "0.2.38"
 description = 'Workflow ETA: automatic timing history and a live display for ComfyUI workflows'
 authors = [{name = "IA-gyz"}]
 license = {text = "MIT"}

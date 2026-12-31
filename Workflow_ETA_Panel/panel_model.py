@@ -7,7 +7,10 @@ from urllib.parse import urlsplit, urlunsplit
 MAX_REPLY = 8 * 1024 * 1024
 
 def number(value):
-    return float(value) if isinstance(value,(int,float)) and not isinstance(value,bool) and math.isfinite(value) and value>=0 else None
+    if isinstance(value,bool) or not isinstance(value,(int,float)):return None
+    try:value=float(value)  # JSON integers have no size limit; a float does
+    except OverflowError:return None
+    return value if math.isfinite(value) and value>=0 else None
 
 def duration(value):
     value=number(value)
@@ -34,7 +37,7 @@ def server_url(text):
         if parts.scheme not in ('http','https') or not parts.hostname or parts.username is not None or parts.password is not None:
             raise ValueError
         if parts.query or parts.fragment or any(ord(c)<32 for c in text):raise ValueError
-        _=parts.port
+        if parts.port==0:raise ValueError  # reading .port also rejects out-of-range values
         return urlunsplit((parts.scheme,parts.netloc,parts.path.rstrip('/'),'',''))
     except (ValueError,AttributeError):
         raise ValueError('Use a ComfyUI URL such as http://127.0.0.1:8188, without a query, fragment or embedded credentials.') from None

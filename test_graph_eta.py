@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from workflow_eta_history import WorkflowETAHistory, SCHEMA_VERSION, make_workflow_eta_graph_signature
 from workflow_eta_tracker import WorkflowETATracker
 
-assert SCHEMA_VERSION == 11
+assert SCHEMA_VERSION == 12
 
 
 def graph(seed=10, steps=20):

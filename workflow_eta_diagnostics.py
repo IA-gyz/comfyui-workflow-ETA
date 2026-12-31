@@ -31,11 +31,20 @@ def _limit_from_environment(name, default, scale=1):
     return value * scale if value >= 0 else default
 _SECRET_KEYS = {'password','passwd','api_key','apikey','access_token','refresh_token','authorization','cookie','cookies','client_secret','secret_key'}
 
-_SECRET_PATTERN = re.compile(r'(api_?key|(^|_)(token|secret|password|passwd))$')
+# Matched against the name in snake_case. Words are whole segments, so max_tokens, tokenizer,
+# certain_percentage, output_path, shape_key and keyframes stay visible.
+_SECRET_PATTERN = re.compile(
+    r'api_?key$'
+    r'|(^|_)(access|private|signing|encryption|ssh|account|master|auth|subscription)_?key(_?id)?$'
+    r'|(^|_)(token|password|passwd|pwd|passphrase|credential|credentials|creds|auth|bearer|pat|certificate|connection_string)$'
+    r'|(^|_)secrets?(_|$)')
 
 def is_secret_key(key):
-    """True for names that hold a credential (hf_token, openaiApiKey), not for max_tokens or tokenizer."""
-    name = re.sub(r'(?<=[a-z0-9])(?=[A-Z])', '_', str(key)).lower().replace('-', '_')
+    """True for names that hold a credential (hf_token, AWS_SECRET_ACCESS_KEY), not for max_tokens or tokenizer.
+
+    A container named this way (aws_credentials, secrets) is redacted as a whole."""
+    name = re.sub(r'(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])', '_', str(key))
+    name = re.sub(r'_?\d+$', '', name.lower().replace('-', '_').replace(' ', '_'))
     return str(key).lower() in _SECRET_KEYS or name in _SECRET_KEYS or bool(_SECRET_PATTERN.search(name))
 
 class WorkflowETAExportBusy(RuntimeError):

@@ -8,7 +8,7 @@ import sys
 import time
 
 try:
-    from PySide6.QtCore import Qt,QTimer,QSettings,QUrl,Signal,QObject,QLockFile,QStandardPaths,QEvent
+    from PySide6.QtCore import Qt,QTimer,QSettings,QUrl,Signal,QObject,QLockFile,QStandardPaths,QEvent,QSysInfo
     from PySide6.QtGui import QFont,QIcon,QDesktopServices,QGuiApplication,QFontMetrics
     from PySide6.QtNetwork import QNetworkAccessManager,QNetworkRequest,QNetworkReply
     from PySide6.QtWidgets import (QApplication,QWidget,QLabel,QVBoxLayout,QHBoxLayout,QGridLayout,QToolButton,
@@ -60,7 +60,7 @@ class StatusPoller(QObject):
                 if code is not None and code!=200:raise ValueError(f'ComfyUI returned HTTP {code}. Check the URL, access rules or login requirements.')
                 if reply.error()!=QNetworkReply.NetworkError.NoError:raise ValueError(reply.errorString())
                 try:payload=json.loads(body)
-                except (ValueError,UnicodeError):raise ValueError('Server returned non-JSON data. Check the ComfyUI base URL.') from None
+                except (ValueError,UnicodeError,RecursionError):raise ValueError('Server returned non-JSON data. Check the ComfyUI base URL.') from None
                 from panel_model import valid_payload
                 self.received.emit(valid_payload(payload))
             except ValueError as error:self.failed.emit(str(error))
@@ -343,7 +343,7 @@ class SingleInstance(QObject):
         self.lock=QLockFile(str(self.folder/(name+'.lock')));self.lock.setStaleLockTime(0)
         self.owned=False;self.seen='';self.timer=QTimer(self)
     def acquire(self):
-        if self.lock.tryLock(0):
+        if self.lock.tryLock(0) or (self.remove_broken_lock() and self.lock.tryLock(0)):
             self.owned=True
             self.seen=self.marker.read_text() if self.marker.exists() else ''
             return True
@@ -354,6 +354,21 @@ class SingleInstance(QObject):
             output.write(uuid.uuid4().hex);temporary=output.name
         os.replace(temporary,self.marker)
         return False
+    def remove_broken_lock(self):
+        """Delete a lock Qt will never release: unreadable, or written under another host name.
+
+        Qt itself already recovers the lock of a dead process. A fresh unreadable file is left
+        alone, because another launch may still be writing it."""
+        if self.lock.error()!=QLockFile.LockError.LockFailedError:return False
+        pid,host,_=self.lock.getLockInfo()[-3:]
+        path=Path(self.lock.fileName())
+        try:
+            if pid<=0:
+                if time.time()-path.stat().st_mtime<10:return False
+            elif not host or host==QSysInfo.machineHostName():return False
+            path.unlink()
+        except OSError:return False
+        return True
     def bind(self,window):
         def activate():
             try:token=self.marker.read_text() if self.marker.exists() else ''

@@ -754,3 +754,30 @@ assert(!(oldFrontendNode.widgets || []).some(w => w.name === "workflow_eta"), "n
 sandbox.LiteGraph.vueNodesMode = false;
 oldFrontendNode.onRemoved();
 console.log("PASS: Nodes 2.0 compatibility — compact DOM widget (values, confidence palette, paper theme, disconnected, caveat), menu panel access, mode-switch create/destroy, old-frontend containment");
+
+// A reconnect mid-run keeps the run on screen; it is only dropped if status stays unreachable.
+(async () => {
+    const settle = () => new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setTimeout(resolve, 300));  // let earlier async cases finish emitting
+    const running = { state: "running", prompt_id: "r", remaining: 65, elapsed: 3, confidence: "estimated",
+        fraction: .05, nodes_done: 2, nodes_total: 8, node: "6", node_class: "KSampler" };
+    const reconnectNode = new NodeType(); reconnectNode.onNodeCreated(); reconnectNode.onAdded();
+    const drawn = () => { labels.length = 0; reconnectNode.onDrawForeground(ctx); return labels.join("|"); };
+    const originalFetch = api.fetchApi;
+    sandbox.setTimeout = callback => setImmediate(callback);
+    for (const [fetch, expected] of [
+        [async () => ({ ok: true, json: async () => running }), "Current: KSampler (#6)"],
+        [async () => { throw new Error("offline"); }, "Ready"],
+    ]) {
+        emit("workflow.eta", running);
+        emit("reconnecting");
+        api.fetchApi = fetch;
+        emit("reconnected");
+        assert(drawn().includes("Current: KSampler (#6)"), "no flash to Ready on reconnect: " + drawn());
+        for (let i = 0; i < 12; i++) await settle();
+        assert(drawn().includes(expected), expected + " after resync: " + drawn());
+    }
+    api.fetchApi = originalFetch;
+    reconnectNode.onRemoved();
+    console.log("PASS: reconnect keeps the running display until status answers");
+})().catch(error => { console.error(error); process.exit(1); });

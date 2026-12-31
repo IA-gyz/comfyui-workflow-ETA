@@ -1,4 +1,4 @@
-# Workflow ETA v0.2.37
+# Workflow ETA v0.2.38
 
 This release aligns the live estimate with the server log and prices the queue:
 it consumes ComfyUI's native `progress_state` events, reports a tqdm-style EMA
@@ -6,7 +6,8 @@ step time as `current_node_eta` (canvas, Nodes 2.0 widget, browser panel and
 desktop panel), projects the prompts waiting behind the running one (`queue`),
 attributes subgraph internals to their host, excludes pending waits from timing,
 keeps overlapping runs tracking in the background, and adds a Nodes 2.0 DOM
-widget. The package version is v0.2.37.
+widget. The package version is v0.2.38. For what changed in v0.2.38, see
+[Lazy branches, patch chains and step profiles](#lazy-branches-patch-chains-and-step-profiles-v0238).
 
 Automatic timing history and a live display for ComfyUI workflows.
 
@@ -103,7 +104,7 @@ its expected maximum, and without resets creates reusable step-family records.
 Interrupted, resumed, multiple-pass, unknown-workload and mismatched-progress
 runs do not supply step-scaling measurements.
 
-The database migrates automatically (current schema: 4). Old timing rows are retained,
+The database migrates automatically (current schema: 12). Old timing rows are retained,
 but cannot be retroactively assigned a trustworthy step-family key. Run the
 unchanged sampler once after installing this release to populate suitable
 history, then change only steps. Scaling is empirical, not a guarantee of
@@ -213,13 +214,15 @@ percentage of sampling steps; it can move backward when estimates change.
 Completed runs remain visible until the next run starts.
 
 The status endpoint /workflow/eta/status restores the latest state on browser
-load or reconnection. Normal updates arrive through workflow.eta WebSocket events.
+load or reconnection. Normal updates arrive through workflow.eta WebSocket events. After a WebSocket reconnect the current display is kept until `/workflow/eta/status` answers; it resets to Ready only if status stays unreachable after three attempts.
 `/workflow/eta/status?compact=1` is the same state without the node inspector's watched data and
 the log lines (see "Resource use" below); the desktop panel and the browser panel page use it.
 The clock button on the WorkflowETA node (next to the settings gear) calls
 POST /workflow/eta/open_panel, which starts the Workflow ETA Panel desktop
-companion bundled in Workflow_ETA_Panel/ (loopback clients only). The panel is
-pointed at the server that received the request, runs with the first interpreter
+companion bundled in Workflow_ETA_Panel/ (requests from this machine only). The panel is
+pointed at the address the request arrived on (the socket, not the `Host` header; with TLS a
+certificate that does not cover that IP address will be rejected by the panel), one launch runs
+at a time, and it runs with the first interpreter
 that can import PySide6 (ComfyUI's venv usually cannot; the system python3 is
 tried too), and a launch failure is returned to the node and shown as a toast.
 No separate install step is needed.
@@ -233,9 +236,17 @@ before the page has loaded still matches), includes it as `theme` in
 `/workflow/eta/status`, and pushes a `workflow.eta.theme` event. The desktop panel and the
 browser panel page follow it live. With several Workflow ETA nodes in one workflow the most
 recently loaded or changed node decides. The request is validated against the seven known
-themes, so it is not restricted to local clients. The three palette tables (`js/workflow_eta.js`,
+themes. The three palette tables (`js/workflow_eta.js`,
 `Workflow_ETA_Panel/panel_model.py`, `workflow_eta_tracker.py`) are kept identical by
 `test_panel_contract.py`.
+
+### Requests that change something
+
+`POST /workflow/eta/theme`, `copy_log` and `open_panel` accept requests from this machine only,
+and refuse requests carrying proxy headers. A browser on another device, or behind a reverse
+proxy, can still view the ETA but cannot change the theme or the log setting or open the panel.
+The first two accept at most 4096 bytes. After rejecting an unreadable body the server closes
+that connection; aiohttp may still log a traceback for an invalid compressed body.
 
 ## Nodes 2.0 compatibility
 
@@ -282,7 +293,8 @@ diverged:
   estimator the server log's progress bar reports — so the two stay aligned as steps
   arrive. Recorded per-node history keeps the median of completed nodes (robust training
   data). The confidence tier stays conservative (still "provisional") until 3+ intervals
-  exist.
+  exist. Since v0.2.38, a sampler with a matching recorded step profile uses that profile
+  for the workflow total instead; `current_node_eta` still reports the EMA.
 - **Waiting is not work.** Nodes that go pending (lazy `check_lazy_status` inputs, staged
   blocks) drop out of the `progress_state` snapshot; the pack detects that transition and
   excludes the wait from the node's duration, its first-step startup projection and the
@@ -344,11 +356,13 @@ now uses those observations in two ways:
 
 ## WorkflowETAHistory and limitations
 
-Records completed successful runs only. Per-node history separates node IDs,
+Records completed successful runs only, with one exception: if a new run reuses the prompt id of an unfinished one,
+the timings of nodes that had already finished are kept (no run total or branch history). Per-node history separates node IDs,
 signatures, cold/warm state and device. Signatures include literal parameters, ancestor model filenames and upstream
 workload fingerprints. Sampler seeds and long prompt text remain excluded.
 
-The fallback ladder prefers matching node/signature/state, then matching
+For sampler nodes, rows recorded with the same upstream patch chain are tried first
+(v0.2.38). Otherwise the fallback ladder prefers matching node/signature/state, then matching
 signature/state, then the same node/class/state across signatures, then class,
 then opposite-state history. Same-node cross-checkpoint fallback is marked
 estimated: different architectures can have substantially different costs.
@@ -405,6 +419,7 @@ Run from this folder:
     python test_step_scaling.py
     python test_empirical_scaling.py
     python test_verbose_logs.py
+    python test_accuracy.py
     node test_frontend.cjs
 
 These check SQLite migration, history lookup, model lineage, state prediction,
@@ -415,7 +430,7 @@ To verify live, run a checkpoint once, change only the seed twice, switch
 checkpoint, then change the seed again. Change both prompts several times to
 exercise separate CLIP encoders. Inspect:
 
-    grep 'workflow-eta' /home/toto/Apps/comfyui/user/comfyui.log
+    grep 'workflow-eta' /path/to/ComfyUI/user/comfyui.log
 
 Expected startup messages include the GPU device and wrapper installation;
 the browser console should show "display ready".
@@ -519,7 +534,7 @@ Logs persist under ComfyUI's user directory at `workflow_eta/diagnostics/` and s
 
 Missing estimates remain null. Interrupted runs retain completed-node durations, error data and current-node observed elapsed time, but do not claim a completed total. Active/crashed runs without terminal records remain explicitly incomplete. A partial last JSONL line is tolerated by the summary exporter and retained in the raw export. Older versions cannot retroactively supply these records.
 
-Full prompt strings and paths are deliberately retained for review; inspect them before sharing. Common explicit credential keys are redacted, but arbitrary free text is not guaranteed to be secret-free. Media data URLs, binary/tensor values and media files are excluded. Strings over 1 MiB, nesting beyond depth 64 and lists beyond 20,000 entries are explicitly truncated. Each run is limited to 64 MiB, with a recording-limit marker if reached. Raw exports are capped at 64 MiB total; older/not-selected and size-omitted files are reported. Local recordings are not automatically deleted. Disable future recording with `WORKFLOW_ETA_DIAGNOSTICS=0` before restarting ComfyUI. Recording/export failures are reported without stopping ETA tracking.
+Full prompt strings and paths are deliberately retained for review; inspect them before sharing. Values under credential-like input names (API keys, tokens, passwords, private and access keys, secrets, credentials) are redacted, including everything inside a container with such a name. Redaction goes by name only, so arbitrary free text is not guaranteed to be secret-free. It is applied when a run is recorded: recordings made by an earlier version are exported as they were written. Media data URLs, binary/tensor values and media files are excluded. Strings over 1 MiB, nesting beyond depth 64 and lists beyond 20,000 entries are explicitly truncated. Each run is limited to 64 MiB, with a recording-limit marker if reached. Raw exports are capped at 64 MiB total; older/not-selected and size-omitted files are reported. Older recordings are removed automatically (see Retention below). Disable future recording with `WORKFLOW_ETA_DIAGNOSTICS=0` before restarting ComfyUI. Recording/export failures are reported without stopping ETA tracking.
 
 Retention: the recorder keeps the newest 200 run files and at most 256 MiB in total and deletes older ones when a run starts (never the run being
 written, and nothing while an export is reading the folder). Set `WORKFLOW_ETA_DIAGNOSTICS_KEEP_RUNS` and `WORKFLOW_ETA_DIAGNOSTICS_MAX_MB` to change
@@ -799,6 +814,63 @@ releases owned resources. Browser exports abort when their settings dialog close
 object URLs are cleaned up on failure, and removed nodes release wrapped-log caches.
 Long watched values use bounded binary-search text fitting instead of repeated
 single-character trimming. See MEMORY_REVIEW.md for evidence, bounds and limitations.
+
+## Lazy branches, patch chains and step profiles (v0.2.38)
+
+### Lazy switches
+
+Recognised: `ComfySwitchNode`, `LazySwitchKJ`, `MagikComboSwitch` and `Magik.SimpleSwitch`.
+Other switch nodes have both branches priced.
+
+- A condition readable from the graph (for example `Magik.Toggle` or a boolean primitive)
+  prices only the selected branch. This needs no history.
+- A condition computed during the run prices both branches. A branch node is dropped once at
+  least three recorded runs of the same graph signature exist and it appears in none of the
+  latest eight, counting executed and cached nodes.
+- A dropped node that runs anyway is added back and priced when it starts.
+
+### Upstream patch chain
+
+Sampler history is first matched on what feeds the sampler's model, guider, sampler and sigmas
+inputs: node classes and their literal settings. Seeds, prompt and path text, and the
+conditioning, latent and noise inputs are excluded. Switches with a readable condition and
+`Any Switch` nodes are followed to their selected input. When no row has the same chain, the
+previous fallback ladder applies.
+
+### Step profiles
+
+A sampler that completes with one progress update for every step stores the timing of each step
+and the time after the last one. During a later run, the matching profile is rescaled to the
+current speed, so skipped steps and uneven schedules are predicted. It is abandoned for the
+live-rate estimate when the observed steps do not fit. The observed speed is used from the
+first measured step interval.
+
+The stored per-step time used for step-count scaling is the mean over the whole pass, so a
+step cache that skips steps does not collapse it. Scaling to a different step count still
+assumes a similar share of skipped steps. Profiles need the same node, chain,
+step count, cold/warm state and device, and are limited to 128 steps. The workflow total uses
+them; the `current_node_eta` figure still reports the console-style EMA, so the two can differ
+on a sampler that skips steps.
+
+### Database
+
+Schema 12 adds `chain` to `node_runs` and `sampler_runs`, `profile` to `sampler_runs`, and the
+`run_nodes` table. Existing rows are kept.
+
+A database that cannot be read because it is corrupt is renamed to
+`history.sqlite.corrupt-<date-time>` (with any WAL files) and a new one is started. A locked or
+read-only database is left in place. Damage that only appears on a later read is not detected
+at startup. Chain and profile matching apply only to runs
+recorded from this version on. Back up `history.sqlite` before upgrading.
+
+### Offline check
+
+The 96 successful runs in one diagnostics export were replayed in order through the v0.2.37
+and v0.2.38 trackers, sampled every 5% of each run (1,920 forecasts). Mean absolute error of
+the remaining time fell from 48.0 s to 9.6 s, and the true value fell inside the displayed
+range 88% of the time (previously 64%). The changes were designed from these same runs, source
+media files were not available to the replay, and this is not a live test. Treat the figures
+as optimistic.
 
 ## Resource use
 

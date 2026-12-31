@@ -1,4 +1,4 @@
-# Parameter tracking in Workflow ETA v0.2.11
+# Parameter tracking in Workflow ETA
 
 Tracking a change means selecting a different history signature or marking a workload uncertain. It does not imply a known timing ratio. Only the sampler scaling cases below estimate across changed configurations.
 
@@ -19,12 +19,13 @@ These keys are matched case-insensitively and propagated from ancestors to downs
 
 Additionally, any key containing `width`, `height`, `batch`, `resolution`, `scale_factor` or `num_frames` is tracked as an upstream workload control. For node class names containing `resize`, `scale`, `crop`, `pad`, `batch`, `repeat` or `tile`, all scalar settings except `seed`, `noise_seed`, `text` and `prompt`, and all direct linked inputs, enter the workload fingerprint. This includes custom interpolation/mode/rounding controls without needing a fixed key list.
 
-Linked workload controls include the upstream scalar dependency graph, including expression text and primitive values. Their changes can therefore separate history even when the numeric result cannot be resolved. Numeric resolution supports primitive/constant/reroute nodes, boolean `ComfySwitchNode` output 0, and whitelisted bounded `ComfyMathExpression` arithmetic on outputs 0/1. Arbitrary custom nodes are not executed to discover values.
+Linked workload controls include the upstream scalar dependency graph, including expression text and primitive values. Their changes can therefore separate history even when the numeric result cannot be resolved. Numeric resolution supports primitive/constant/reroute nodes, `Magik.Toggle` output 0, boolean `ComfySwitchNode` output 0, and whitelisted bounded `ComfyMathExpression` arithmetic on outputs 0/1. Arbitrary custom nodes are not executed to discover values.
 
 ## General node history and context
 
 - Each node's class, node ID, literal inputs, ancestor model filenames and upstream workload controls contribute to history selection. The fallback ladder can still use less-specific history and labels it estimated.
 - Generic direct scalar inputs are included, with the exceptions below. For example LoRA strength, scheduler selection or short enum values can separate the affected node's exact history. This does **not** mean every arbitrary upstream scalar change propagates to every descendant: only model filenames and workload controls have that general propagation rule.
+- Sampler nodes additionally prefer history with the same upstream patch chain (model, guider, sampler and sigmas inputs), so a patch such as an accelerator or step cache separates timings. See the v0.2.38 section of README.md.
 - Model filenames with `.safetensors`, `.ckpt`, `.pt`, `.pth`, `.bin`, `.gguf` or `.sft` extensions propagate through model lineage. Replacing weights under the same filename is not reliably detected.
 - Device identity, per-node cold/warm heuristic and execution cache events affect matching or remaining-work selection. Cold/warm is inferred from residency and the previous completed run, rather than measuring each model's actual loading cost in advance.
 - Live sampler progress updates the ETA independently of parameter matching. Repeated/reset progress is treated conservatively.
